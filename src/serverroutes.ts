@@ -90,6 +90,25 @@ import { ManufacturerCodeValues } from '@canboat/ts-pgns'
 const readdir = util.promisify(fs.readdir)
 const debug = createDebug('signalk-server:serverroutes')
 
+// Resolved rather than joined to the server's own node_modules, as npm
+// hoists the admin UI next to the server when the server is installed as a
+// dependency (the Docker image runs `npm install signalk-server`).
+function getAdminUiPath() {
+  try {
+    return path.join(
+      path.dirname(require.resolve('@signalk/server-admin-ui/package.json')),
+      'public'
+    )
+  } catch (err) {
+    // An optional dependency, so it may not be installed at all.
+    debug(err)
+    return path.join(
+      __dirname,
+      '/../node_modules/@signalk/server-admin-ui/public'
+    )
+  }
+}
+
 // Schemas for the atomic priorities payload and its sub-documents. These are
 // the same shapes the delta engine and the persisted settings.json already
 // expect; the schemas exist so bad admin requests cannot poison settings.json
@@ -413,17 +432,14 @@ module.exports = function (
     )
   }
 
+  const adminUiPath = getAdminUiPath()
+
   // Vite 8 (Rolldown) changed CSS url() rewriting for publicDir assets: the built CSS
   // references logos as url(public_src/img/...) which resolves to assets/public_src/img/
   // relative to the CSS file, not the actual img/ location. Serve default logos from there.
   app.use(
     '/admin/assets/public_src/img',
-    express.static(
-      path.join(
-        __dirname,
-        '/../node_modules/@signalk/server-admin-ui/public/img'
-      )
-    )
+    express.static(path.join(adminUiPath, 'img'))
   )
 
   // mount before the main /admin
@@ -442,11 +458,6 @@ module.exports = function (
       res.redirect(301, to)
     })
   }
-
-  const adminUiPath = path.join(
-    __dirname,
-    '/../node_modules/@signalk/server-admin-ui/public'
-  )
 
   function serveIndexWithAddonScripts(indexPath: string, res: Response) {
     fs.readFile(indexPath, (err, indexContent) => {
@@ -880,6 +891,7 @@ module.exports = function (
           isUndefined(app.config.settings.enablePluginLogging) ||
           app.config.settings.enablePluginLogging,
         trustProxy: app.config.settings.trustProxy || false,
+        httpAlongsideSsl: app.config.settings.httpAlongsideSsl || false,
         useBLEManager:
           app.config.settings.bleApi?.localBluetoothManaged || false
       },
@@ -1179,6 +1191,11 @@ module.exports = function (
       updatedSettings.ssl = settings.options.ssl
     }
 
+    if (!isUndefined(settings.options.httpAlongsideSsl)) {
+      updatedSettings.httpAlongsideSsl =
+        settings.options.httpAlongsideSsl === true
+    }
+
     if (!isUndefined(settings.options.wsCompression)) {
       updatedSettings.wsCompression = settings.options.wsCompression
     }
@@ -1372,7 +1389,7 @@ module.exports = function (
     setString('name', newVessel.name)
     setString('mmsi', newVessel.mmsi)
 
-    if (newVessel.uuid && !self.mmsi) {
+    if (newVessel.uuid) {
       setString('uuid', newVessel.uuid)
     } else {
       delete self.uuid
@@ -1455,7 +1472,7 @@ module.exports = function (
     app.config.vesselName = vessel.name
     de.setSelfValue('mmsi', vessel.mmsi)
     app.config.vesselMMSI = vessel.mmsi
-    if (vessel.uuid && !vessel.mmsi) {
+    if (vessel.uuid) {
       de.setSelfValue('uuid', vessel.uuid)
       app.config.vesselUUID = vessel.uuid
     } else {
