@@ -50,11 +50,18 @@ export const COURSE_POINT_TYPES = {
   Location: 'Location' as CoursePointType
 }
 
+/**
+ * When an active route moves on to its next point by itself.
+ * @category Course API
+ */
+export type AutoAdvance = 'off' | 'arrivalCircle' | 'perpendicular' | 'either'
+
 /** @category Course API */
 export interface CourseInfo {
   startTime: string | null
   targetArrivalTime: string | null
   arrivalCircle: number
+  autoAdvance: AutoAdvance
   activeRoute: ActiveRoute | null
   nextPoint: NextPreviousPoint | null
   previousPoint: NextPreviousPoint | null
