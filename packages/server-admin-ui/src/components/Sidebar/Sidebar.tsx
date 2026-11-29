@@ -192,6 +192,14 @@ export default function Sidebar({ location }: SidebarProps) {
       }
     }
 
+    const deprecatedCount = appStore.installed.filter(
+      (app) => app.deprecated
+    ).length
+    const deprecatedBadge: BadgeData | null =
+      deprecatedCount > 0
+        ? { variant: 'danger', text: `${deprecatedCount}`, color: 'danger' }
+        : null
+
     if (appStore.storeAvailable === false) {
       updatesBadge = {
         variant: 'danger',
@@ -267,19 +275,21 @@ export default function Sidebar({ location }: SidebarProps) {
                   text: `${prioritiesAttentionCount}`
                 }
               : null
-        },
-        {
-          name: 'Preferences',
-          url: '/data/preferences',
-          badge:
-            unconfiguredGnssCount > 0
-              ? { variant: 'warning', text: `${unconfiguredGnssCount}` }
-              : null
-        },
-        { name: 'Fiddler', url: '/data/fiddler' },
-        { name: 'BLE Manager', url: '/data/blemanager' }
+        }
       )
     }
+    dataChildren.push({
+      name: 'Preferences',
+      url: '/data/preferences',
+      badge:
+        isAdmin && unconfiguredGnssCount > 0
+          ? { variant: 'warning', text: `${unconfiguredGnssCount}` }
+          : null
+    })
+    if (isAdmin) {
+      dataChildren.push({ name: 'Fiddler', url: '/data/fiddler' })
+    }
+    dataChildren.push({ name: 'BLE Manager', url: '/data/blemanager' })
 
     const result: NavItemData[] = [
       {
@@ -319,12 +329,17 @@ export default function Sidebar({ location }: SidebarProps) {
           name: 'Apps & Plugins',
           url: '/apps',
           icon: 'icon-basket',
-          badges: [updatesBadge, unconfiguredBadge, historyProviderBadge],
+          badges: [
+            updatesBadge,
+            deprecatedBadge,
+            unconfiguredBadge,
+            historyProviderBadge
+          ],
           children: [
             {
               name: 'Store',
               url: '/apps/store',
-              badge: updatesBadge
+              badges: [updatesBadge, deprecatedBadge]
             },
             {
               name: 'Configuration',
@@ -359,6 +374,13 @@ export default function Sidebar({ location }: SidebarProps) {
           ]
         }
       )
+    } else {
+      result.push({
+        name: 'Apps & Plugins',
+        url: '/apps',
+        icon: 'icon-basket',
+        children: [{ name: 'Store', url: '/apps/store' }]
+      })
     }
 
     if (isAdmin) {

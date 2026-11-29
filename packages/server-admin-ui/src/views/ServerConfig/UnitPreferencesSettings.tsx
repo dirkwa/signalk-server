@@ -17,6 +17,7 @@ import {
   usePresets,
   useStore
 } from '../../store'
+import UnitPreferencesLoadNotice from '../../components/UnitPreferencesLoadNotice'
 
 type UploadStatus = 'uploading' | 'success' | 'duplicate' | 'error' | null
 
@@ -40,18 +41,21 @@ const UnitPreferencesSettings: React.FC = () => {
   const [updateServerDefault, setUpdateServerDefault] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  // The chosen preset is saved as the user's application data, which the
+  // server lets only users with write access store.
+  const loggedIn = loginStatus.status === 'loggedIn'
+  const canChoose =
+    loginStatus.authenticationRequired === false ||
+    (loggedIn && loginStatus.userLevel !== 'readonly')
+
+  // Every logged-in user may read; the preset to show changes with the user.
+  const canRead = loggedIn || canChoose || loginStatus.readOnlyAccess
+  const username = loginStatus.username
   useEffect(() => {
-    if (
-      loginStatus.status === 'loggedIn' ||
-      loginStatus.authenticationRequired === false
-    ) {
+    if (canRead) {
       fetchUnitPreferences()
     }
-  }, [
-    fetchUnitPreferences,
-    loginStatus.status,
-    loginStatus.authenticationRequired
-  ])
+  }, [fetchUnitPreferences, canRead, username])
 
   const isAdmin =
     !loginStatus.authenticationRequired ||
@@ -269,6 +273,7 @@ const UnitPreferencesSettings: React.FC = () => {
         <FontAwesomeIcon icon={faSliders} /> <strong>Unit Preferences</strong>
       </Card.Header>
       <Card.Body>
+        <UnitPreferencesLoadNotice />
         <Form.Group as={Row} className="mb-3">
           <Col md={2}>
             <Form.Label>Display Units</Form.Label>
@@ -280,8 +285,12 @@ const UnitPreferencesSettings: React.FC = () => {
                 onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
                   handlePresetChange(e.target.value)
                 }
+                disabled={!canChoose}
                 style={{ maxWidth: '300px' }}
               >
+                {!presets.some((p) => p.name === activePreset) && (
+                  <option value={activePreset}>{activePreset} (missing)</option>
+                )}
                 <optgroup label="Built-in">
                   {builtInPresets.map((p) => (
                     <option key={p.name} value={p.name}>
@@ -310,6 +319,13 @@ const UnitPreferencesSettings: React.FC = () => {
                 </Button>
               )}
             </div>
+            {!canChoose && (
+              <Form.Text className="text-muted">
+                {loggedIn
+                  ? 'Only users with write access can choose their own display units.'
+                  : 'Log in to choose your own display units.'}
+              </Form.Text>
+            )}
             {isAdmin && (
               <div style={{ marginTop: '10px' }}>
                 <Form.Check

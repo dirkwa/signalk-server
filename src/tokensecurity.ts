@@ -25,12 +25,16 @@ import {
   hasValues,
   hasMeta,
   Context,
+  Meta,
   Path,
+  PathValue,
   RoutePermission
 } from '@signalk/server-api'
 import ms, { StringValue } from 'ms'
 import cookieParser from 'cookie-parser'
 import { createHash, randomBytes } from 'crypto'
+
+const APPSTORE_BROWSE_PATHS = /^\/(available|plugin|icon)(\/|$)/
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const pathToRegexp: (path: string) => RegExp = require('path-to-regexp')
@@ -51,6 +55,7 @@ import {
   saveSecurityConfig,
   RequestStatusData,
   ACL,
+  PluginRoutePermission,
   SecurityStrategy,
   SkPrincipal,
   LoginResponse as SecurityLoginResponse,
@@ -255,16 +260,20 @@ function tokenSecurityFactory(
 
   const RESERVED_PLUGIN_PATHS = ['/', '/config']
 
-  const pluginRoutePermissions: Array<{
+  type PluginRoutePermissionEntry = {
+    pluginId: string
     method: string
     regex: RegExp
-    permission: 'readwrite' | 'readonly'
-  }> = []
+    permission: PluginRoutePermission['permission']
+  }
 
-  strategy.registerPluginRoutePermissions = function (
+  const pluginRoutePermissions: PluginRoutePermissionEntry[] = []
+
+  function toPermissionEntries(
     pluginId: string,
-    permissions: RoutePermission[]
-  ): void {
+    permissions: PluginRoutePermission[]
+  ): PluginRoutePermissionEntry[] {
+    const entries: PluginRoutePermissionEntry[] = []
     for (const { method, path, permission } of permissions) {
       const normalizedPath = path.startsWith('/') ? path : `/${path}`
       if (
@@ -273,12 +282,45 @@ function tokenSecurityFactory(
         continue
       }
       const fullPath = `/plugins/${pluginId}${normalizedPath}`
-      pluginRoutePermissions.push({
+      entries.push({
+        pluginId,
         method: method.toUpperCase(),
         regex: pathToRegexp(fullPath),
         permission
       })
     }
+    return entries
+  }
+
+  // Express routing and pathToRegexp are case-insensitive, so this must be too
+  function isReservedPluginPath(pluginId: string, requestPath: string) {
+    const prefix = `/plugins/${pluginId}`.toLowerCase()
+    const path = requestPath.toLowerCase()
+    return (
+      path.startsWith(prefix) &&
+      RESERVED_PLUGIN_PATHS.includes(path.slice(prefix.length) || '/')
+    )
+  }
+
+  strategy.registerPluginRoutePermissions = function (
+    pluginId: string,
+    permissions: RoutePermission[]
+  ): void {
+    pluginRoutePermissions.push(...toPermissionEntries(pluginId, permissions))
+  }
+
+  strategy.replacePluginRoutePermissions = function (
+    pluginId: string,
+    permissions: PluginRoutePermission[]
+  ): void {
+    // Built first, so a path that fails to compile leaves the old entries
+    const entries = toPermissionEntries(pluginId, permissions)
+    for (let i = pluginRoutePermissions.length - 1; i >= 0; i--) {
+      if (pluginRoutePermissions[i].pluginId === pluginId) {
+        pluginRoutePermissions.splice(i, 1)
+      }
+    }
+    pluginRoutePermissions.push(...entries)
   }
 
   const { expiration = 'NEVER' } = config
@@ -580,10 +622,14 @@ function tokenSecurityFactory(
     }
   }
 
+  // Own properties only: a connection admitted without a token has neither,
+  // and must not pick them up from a polluted prototype.
   function hasAdminAccess(req: Request | SecurityWSConnection): boolean {
     const skReq = req as AuthenticatedRequest
     return (
+      Object.hasOwn(skReq, 'skIsAuthenticated') &&
       skReq.skIsAuthenticated === true &&
+      Object.hasOwn(skReq, 'skPrincipal') &&
       skReq.skPrincipal !== undefined &&
       skReq.skPrincipal.permissions === 'admin'
     )
@@ -661,7 +707,9 @@ function tokenSecurityFactory(
         (entry) => entry.method === req.method && entry.regex.test(requestPath)
       )
 
-      if (match) {
+      // A declared pattern such as /:name also matches the server's own
+      // routes for the plugin, which stay admin-only.
+      if (match && !isReservedPluginPath(match.pluginId, requestPath)) {
         if (match.permission === 'readonly') {
           const skReq = req as SKRequest
           if (skReq.skIsAuthenticated) {
@@ -669,7 +717,9 @@ function tokenSecurityFactory(
           }
           return handlePermissionDenied(req, res)
         }
-        return writeMw(req, res, next)
+        if (match.permission === 'readwrite') {
+          return writeMw(req, res, next)
+        }
       }
 
       return adminMw(req, res, next)
@@ -830,16 +880,28 @@ function tokenSecurityFactory(
     ;[
       '/restart',
       '/runDiscovery',
-      '/appstore',
       '/security',
       '/settings',
       '/backup',
       '/restore',
       '/providers',
-      '/vessel',
       '/serialports'
     ].forEach((p) =>
       app.use(`${SERVERROUTESPREFIX}${p}`, adminAuthenticationMiddleware(false))
+    )
+
+    // Browsing the store is open to read-only users; every other appstore
+    // route, including any added later, stays with the admin.
+    const appstoreAdmin = adminAuthenticationMiddleware(false)
+    app.use(
+      `${SERVERROUTESPREFIX}/appstore`,
+      (req: Request, res: Response, next: NextFunction) => {
+        if (req.method === 'GET' && APPSTORE_BROWSE_PATHS.test(req.path)) {
+          next()
+        } else {
+          appstoreAdmin(req, res, next)
+        }
+      }
     )
 
     app.use('/plugins', http_authorize(false))
@@ -1306,12 +1368,49 @@ function tokenSecurityFactory(
     options = theConfig as TokenSecurityOptions
   }
 
+  // entries come straight from the client, so null or pathless entries are
+  // possible despite the types
+  function anyDeniesWrite(
+    entries: (PathValue | Meta | null | undefined)[],
+    identifier: string,
+    context: string,
+    source: string
+  ): boolean {
+    for (const entry of entries) {
+      if (
+        entry === null ||
+        entry === undefined ||
+        typeof entry.path !== 'string' ||
+        !strategy.checkACL(identifier, context, entry.path, source, 'write')
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function readableEntries<T extends PathValue | Meta>(
+    entries: T[],
+    identifier: string,
+    context: string,
+    source: string
+  ): T[] {
+    const readable: T[] = []
+    for (const entry of entries) {
+      if (strategy.checkACL(identifier, context, entry.path, source, 'read')) {
+        readable.push(entry)
+      }
+    }
+    return readable
+  }
+
   strategy.shouldAllowWrite = function (
     req: Request | SecurityWSConnection,
     delta: Delta
   ): boolean {
     const skReq = req as AuthenticatedRequest
     if (
+      Object.hasOwn(skReq, 'skPrincipal') &&
       skReq.skPrincipal &&
       (skReq.skPrincipal.permissions === 'admin' ||
         skReq.skPrincipal.permissions === 'readwrite')
@@ -1321,52 +1420,19 @@ function tokenSecurityFactory(
           ? 'vessels.self'
           : delta.context || 'vessels.self'
 
+      const identifier = skReq.skPrincipal.identifier
       const notAllowed = delta.updates.find((update: Update) => {
         let source = (update as { $source?: string }).$source
         if (!source) {
           source = getSourceId(update.source)
         }
 
-        if (hasValues(update)) {
-          return update.values.find((valuePath) => {
-            if (
-              valuePath === null ||
-              valuePath === undefined ||
-              typeof valuePath.path !== 'string'
-            ) {
-              return true
-            }
-            return (
-              strategy.checkACL(
-                skReq.skPrincipal!.identifier,
-                context,
-                valuePath.path,
-                source!,
-                'write'
-              ) === false
-            )
-          })
-        } else if (hasMeta(update)) {
-          return update.meta.find((metaPath) => {
-            if (
-              metaPath === null ||
-              metaPath === undefined ||
-              typeof metaPath.path !== 'string'
-            ) {
-              return true
-            }
-            return (
-              strategy.checkACL(
-                skReq.skPrincipal!.identifier,
-                context,
-                metaPath.path,
-                source!,
-                'write'
-              ) === false
-            )
-          })
-        }
-        return false
+        return (
+          (hasValues(update) &&
+            anyDeniesWrite(update.values, identifier, context, source!)) ||
+          (hasMeta(update) &&
+            anyDeniesWrite(update.meta, identifier, context, source!))
+        )
       })
 
       // true if we did not find anything disallowing the write
@@ -1421,41 +1487,25 @@ function tokenSecurityFactory(
         delta.context === app.selfContext
           ? 'vessels.self'
           : delta.context || 'vessels.self'
+      const identifier = principal.identifier
 
       filtered.updates = delta.updates
-        .map((update: Update) => {
-          if (hasValues(update)) {
-            const res = update.values
-              .map((valuePath) => {
-                return strategy.checkACL(
-                  principal.identifier,
-                  context,
-                  valuePath.path,
-                  update.source as unknown as string,
-                  'read'
-                )
-                  ? valuePath
-                  : null
-              })
-              .filter((vp): vp is NonNullable<typeof vp> => vp !== null)
-            const updatedUpdate = { ...update, values: res }
-            return res.length > 0 ? updatedUpdate : null
-          } else if (hasMeta(update)) {
-            const res = update.meta
-              .map((metaPath) => {
-                return strategy.checkACL(
-                  principal.identifier,
-                  context,
-                  metaPath.path,
-                  update.source as unknown as string,
-                  'read'
-                )
-                  ? metaPath
-                  : null
-              })
-              .filter((mp): mp is NonNullable<typeof mp> => mp !== null)
-            const updatedUpdate = { ...update, meta: res }
-            return res.length > 0 ? updatedUpdate : null
+        .map((update: Update): Update | null => {
+          const source = update.source as unknown as string
+          const values = hasValues(update)
+            ? readableEntries(update.values, identifier, context, source)
+            : undefined
+          const meta = hasMeta(update)
+            ? readableEntries(update.meta, identifier, context, source)
+            : undefined
+          if (values && meta) {
+            return values.length > 0 || meta.length > 0
+              ? { ...update, values, meta }
+              : null
+          } else if (values) {
+            return values.length > 0 ? { ...update, values } : null
+          } else if (meta) {
+            return meta.length > 0 ? { ...update, meta } : null
           }
           return update
         })

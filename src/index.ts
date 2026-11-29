@@ -25,6 +25,8 @@ import {
   DeltaInputHandler,
   FullSignalK,
   getSourceId,
+  hasForbiddenPathSegment,
+  hasUnsafeSourceKey,
   Path,
   PropertyValues,
   SKVersion,
@@ -35,12 +37,13 @@ import {
   WithFeatures
 } from '@signalk/server-api'
 import { randomUUID } from 'crypto'
-import express, { IRouter, Request, Response } from 'express'
+import express, { IRouter, NextFunction, Request, Response } from 'express'
 import http from 'http'
 import https from 'https'
 import _ from 'lodash'
 import path from 'path'
 import { startApis } from './api'
+import type { CourseApi } from './api/course'
 import type { HistoryApiHttpRegistry } from './api/history'
 import { ServerApp, SignalKMessageHub, WithConfig } from './app'
 import { ConfigApp, load, sendBaseDeltas } from './config/config'
@@ -66,6 +69,10 @@ import {
   WithSecurityStrategy
 } from './security.js'
 import { setupCors } from './cors'
+import {
+  createExposureObserver,
+  observeClientAddresses
+} from './exposureWarning'
 import SubscriptionManager from './subscriptionmanager'
 import { PluginId, PluginManager } from './interfaces/plugins'
 import { OpenApiDescription, OpenApiRecord } from './api/swagger'
@@ -133,13 +140,16 @@ class Server {
   pendingSourceRefMigrations?: Set<NodeJS.Timeout>
   private providerStatusEmitter: ThrottledCaller
   private connections?: ConnectionTracker
-  private redirectConnections?: ConnectionTracker
+  private secondaryConnections?: ConnectionTracker
 
   constructor(opts: { securityConfig: SecurityConfig }) {
     checkNodeVersion()
     const FILEUPLOADSIZELIMIT = process.env.FILEUPLOADSIZELIMIT || '10mb'
     const bodyParser = require('body-parser')
     const app = express() as any
+    // First, so that requests CORS or the body parsers end are noted too.
+    app.noteClientAddress = createExposureObserver(app)
+    app.use(observeClientAddresses(app.noteClientAddress))
     app.use(require('compression')())
     app.use(
       helmet({
@@ -151,7 +161,8 @@ class Server {
         // Other sites get the origin only (scheme, host, port), never the path
         // or query; tile servers that require a Referer accept webapp requests.
         referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
-        hsts: true,
+        // Added after load(), since it depends on httpAlongsideSsl
+        hsts: false,
 
         // DISABLED (would break chart plotters, plugins, webapps):
         frameguard: false, // Allow embedding in iframes (chart plotters, MFDs)
@@ -169,6 +180,24 @@ class Server {
     _.merge(app, opts)
 
     load(app)
+
+    // HSTS covers every port of a host, so a browser that saw it would
+    // rewrite http:// on the plain port to https:// and fail. While the plain
+    // HTTP listener runs, HTTPS responses carry max-age=0 instead, which
+    // clears a policy a browser kept from before. The listener, not the saved
+    // httpAlongsideSsl, decides: the setting takes effect on restart, and a
+    // listener that failed to bind is cleared.
+    const hsts = helmet.strictTransportSecurity()
+    const clearHsts = helmet.strictTransportSecurity({ maxAge: 0 })
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (!app.plainHttpServer) {
+        hsts(req, res, next)
+      } else if (req.secure) {
+        clearHsts(req, res, next)
+      } else {
+        next()
+      }
+    })
 
     // Apply trust proxy setting if configured
     if (app.config.settings.trustProxy !== undefined) {
@@ -511,7 +540,7 @@ class Server {
       skVersion = SKVersion.v1
     ) => {
       if (data && Array.isArray(data.updates)) {
-        incDeltaStatistics(app, providerId)
+        incDeltaStatistics(app, providerId, data)
 
         if (
           typeof data.context === 'undefined' ||
@@ -520,12 +549,29 @@ class Server {
           data.context = ('vessels.' + app.selfId) as Context
         }
 
+        if (
+          typeof data.context === 'string' &&
+          hasForbiddenPathSegment(data.context)
+        ) {
+          console.warn(
+            `Discarding delta from ${providerId}: prototype key in context`
+          )
+          return
+        }
+
         const now = new Date()
         data.updates = data.updates
           .map((update: Partial<Update>) => {
             if (!isValidUpdate(update)) {
               console.warn(
                 `Discarding update from ${providerId}: invalid values entry (null or missing path)`
+              )
+              return undefined
+            }
+
+            if (hasPrototypeKey(update)) {
+              console.warn(
+                `Discarding update from ${providerId}: prototype key in source or path`
               )
               return undefined
             }
@@ -777,7 +823,9 @@ class Server {
         debug(`primary port:${primaryPort}`)
         server.listen(primaryPort, () => {
           console.log(
-            'signalk-server running at 0.0.0.0:' + primaryPort.toString() + '\n'
+            typeof primaryPort === 'number'
+              ? `signalk-server running at 0.0.0.0:${primaryPort}\n`
+              : `signalk-server running on systemd socket fd ${primaryPort.fd}\n`
           )
           app.started = true
           app.stalenessEnforcer?.start()
@@ -786,16 +834,27 @@ class Server {
         const secondaryPort = getSecondaryPort(app)
         debug(`secondary port:${primaryPort}`)
         if (app.config.settings.ssl && secondaryPort) {
-          startRedirectToSsl(
-            secondaryPort,
-            getExternalPort(app),
-            (anErr: any, aServer: any, connections: ConnectionTracker) => {
-              if (!anErr) {
-                app.redirectServer = aServer
-                this.redirectConnections = connections
+          if (app.config.settings.httpAlongsideSsl) {
+            const plainServer = startPlainHttp(secondaryPort, server, () => {
+              delete app.secondaryServer
+              delete app.plainHttpServer
+              delete this.secondaryConnections
+            })
+            app.secondaryServer = plainServer
+            app.plainHttpServer = plainServer
+            this.secondaryConnections = new ConnectionTracker(plainServer)
+          } else {
+            startRedirectToSsl(
+              secondaryPort,
+              getExternalPort(app),
+              (anErr: any, aServer: any, connections: ConnectionTracker) => {
+                if (!anErr) {
+                  app.secondaryServer = aServer
+                  this.secondaryConnections = connections
+                }
               }
-            }
-          )
+            )
+          }
         }
       })
     })
@@ -833,7 +892,7 @@ class Server {
 
   async stop(cb?: () => void) {
     this.providerStatusEmitter.cancel()
-    const { connections, redirectConnections } = this
+    const { connections, secondaryConnections } = this
     if (!this.app.started || !connections) {
       return this
     }
@@ -857,6 +916,7 @@ class Server {
       })
 
       this.app.stalenessEnforcer?.stop()
+      ;(this.app as { courseApi?: CourseApi }).courseApi?.stop()
 
       // Cancel a pending history-provider grace timer; reload() creates
       // a fresh registry, so a timer left running here would emit a
@@ -884,12 +944,13 @@ class Server {
       return new Promise((resolve, reject) => {
         connections.close(CONNECTION_CLOSE_GRACE_MS, () => {
           debug('Server closed')
-          if (redirectConnections) {
+          if (secondaryConnections) {
             try {
-              redirectConnections.close(CONNECTION_CLOSE_GRACE_MS, () => {
-                debug('Redirect server closed')
-                delete that.app.redirectServer
-                delete that.redirectConnections
+              secondaryConnections.close(CONNECTION_CLOSE_GRACE_MS, () => {
+                debug('Secondary server closed')
+                delete that.app.secondaryServer
+                delete that.app.plainHttpServer
+                delete that.secondaryConnections
                 that.app.started = false
                 cb && cb()
                 resolve(that)
@@ -1090,7 +1151,7 @@ function createServer(app: any, cb: (err: any, server?: any) => void) {
 }
 
 function startRedirectToSsl(
-  port: number,
+  port: number | { fd: number },
   redirectPort: number,
   cb: (e: unknown, server: any, connections: ConnectionTracker) => void
 ) {
@@ -1102,9 +1163,39 @@ function startRedirectToSsl(
   const server = http.createServer(redirectApp)
   const connections = new ConnectionTracker(server)
   server.listen(port, () => {
-    console.log(`Redirect server running on port ${port.toString()}`)
+    console.log(
+      typeof port === 'number'
+        ? `Redirect server running on port ${port}`
+        : `Redirect server running on systemd socket fd ${port.fd}`
+    )
     cb(null, server, connections)
   })
+}
+
+// Hands every plain HTTP request and upgrade to the HTTPS server's own
+// listeners, so routes, WebSockets and anything a plugin attaches to
+// app.server behave the same on both ports.
+function startPlainHttp(
+  port: number,
+  tlsServer: https.Server,
+  onBindError: () => void
+) {
+  const server = http.createServer((req, res) =>
+    tlsServer.emit('request', req, res)
+  )
+  server.on('upgrade', (req, socket, head) =>
+    tlsServer.emit('upgrade', req, socket, head)
+  )
+  server.on('error', (err) => {
+    console.error(`Plain HTTP server on port ${port.toString()}: ${err}`)
+    if (!server.listening) {
+      onBindError()
+    }
+  })
+  server.listen(port, () => {
+    console.log(`Plain HTTP server running on port ${port.toString()}`)
+  })
+  return server
 }
 
 function startMdns(app: ServerApp & WithConfig) {
@@ -1233,4 +1324,31 @@ function isValidUpdate(update: unknown): update is Partial<Update> {
     return false
   }
   return true
+}
+
+// Sources and paths become object keys throughout the server, so one that
+// names a prototype member must not get past the boundary.
+function hasPrototypeKey(update: Partial<Update>): boolean {
+  if (hasUnsafeSourceKey(update)) {
+    return true
+  }
+  const { values, meta } = update as {
+    values?: Array<{ path: string }>
+    meta?: unknown
+  }
+  if (values) {
+    for (const v of values) {
+      if (hasForbiddenPathSegment(v.path)) {
+        return true
+      }
+    }
+  }
+  if (Array.isArray(meta)) {
+    for (const m of meta) {
+      if (typeof m?.path === 'string' && hasForbiddenPathSegment(m.path)) {
+        return true
+      }
+    }
+  }
+  return false
 }

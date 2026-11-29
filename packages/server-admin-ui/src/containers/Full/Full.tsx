@@ -15,6 +15,7 @@ import {
 import Container from 'react-bootstrap/Container'
 import { useLoginStatus, type LoginStatus } from '../../store'
 
+import PageTitle from './PageTitle'
 import Header from '../../components/Header/Header'
 import Sidebar from '../../components/Sidebar/Sidebar'
 import Aside from '../../components/Aside/Aside'
@@ -279,6 +280,7 @@ export default function Full() {
 
   return (
     <div className="app">
+      <PageTitle />
       <Header />
       <div className="app-body">
         <Sidebar location={location} />
@@ -327,7 +329,12 @@ export default function Full() {
                 />
                 <Route
                   path="/data/preferences"
-                  element={<ProtectedRoute component={PreferencesPage} />}
+                  element={
+                    <ProtectedRoute
+                      component={PreferencesPage}
+                      supportsReadOnly
+                    />
+                  }
                 />
                 <Route
                   path="/data/fiddler"
@@ -356,11 +363,13 @@ export default function Full() {
                 />
                 <Route
                   path="/apps/store/plugin/:name"
-                  element={<ProtectedRoute component={DetailView} />}
+                  element={
+                    <ProtectedRoute component={DetailView} supportsReadOnly />
+                  }
                 />
                 <Route
                   path="/apps/store/*"
-                  element={<ProtectedRoute component={Apps} />}
+                  element={<ProtectedRoute component={Apps} supportsReadOnly />}
                 />
                 <Route
                   path="/apps/configuration/:pluginid"
@@ -405,7 +414,9 @@ export default function Full() {
                 />
                 <Route
                   path="/data/blemanager"
-                  element={<ProtectedRoute component={BLEManager} />}
+                  element={
+                    <ProtectedRoute component={BLEManager} supportsReadOnly />
+                  }
                 />
                 <Route
                   path="/security/settings"

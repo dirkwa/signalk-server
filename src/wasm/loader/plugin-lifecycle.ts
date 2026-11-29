@@ -13,12 +13,17 @@ import { WasmPlugin } from './types'
 import { wasmPlugins, restartTimers, setPluginStatus } from './plugin-registry'
 import { getWasmRuntime, resetWasmRuntime } from '../wasm-runtime'
 import { resetSubscriptionManager } from '../wasm-subscriptions'
-import { backwardsCompat } from './plugin-routes'
+import { backwardsCompat, setupPluginSpecificRoutes } from './plugin-routes'
 import { updateResourceProviderInstance } from '../bindings/resource-provider'
 import { updateWeatherProviderInstance } from '../bindings/weather-provider'
 import { updateRadarProviderInstance } from '../bindings/radar-provider'
 import { socketManager } from '../bindings/socket-manager'
 import { cleanupWasmPutHandlers } from '../bindings/env-imports'
+import {
+  closeAllBleForPlugin,
+  setBleEventSink,
+  WasmBleEvent
+} from '../bindings/ble'
 
 const debug = Debug('signalk:wasm:loader')
 
@@ -27,6 +32,12 @@ const pollTimers: Map<string, NodeJS.Timeout> = new Map()
 
 // Track delta subscription unsubscribe functions for plugins
 const deltaUnsubscribers: Map<string, () => void> = new Map()
+
+const MAX_STARTUP_BLE_EVENTS = 1000
+
+function isBleStreamEvent(event: WasmBleEvent): boolean {
+  return event.type === 'advertisement' || event.type === 'notify'
+}
 
 // Mutex for serializing network-capable plugin starts
 // as-fetch uses global state that gets corrupted with parallel plugin starts
@@ -92,6 +103,42 @@ async function startWasmPluginInternal(
     }
     const configJson = JSON.stringify(startConfig)
     debug(`Starting plugin with config: ${configJson}`)
+
+    // Registered before start() because the plugin subscribes from there.
+    // Events raised while start() runs are held until it has returned, as
+    // the instance cannot take calls in the middle of it
+    const startupBleEvents: WasmBleEvent[] = []
+    let startupBleOverflowLogged = false
+    const deliverBleEvent = (event: WasmBleEvent) => {
+      try {
+        plugin.instance?.exports?.ble_handler?.(JSON.stringify(event))
+      } catch (bleError) {
+        debug(`[${pluginId}] ble_handler error: ${bleError}`)
+      }
+    }
+    if (plugin.instance.exports.ble_handler) {
+      setBleEventSink(pluginId, (event) => {
+        if (plugin.status === 'running') {
+          deliverBleEvent(event)
+        } else if (plugin.status === 'starting') {
+          // Advertisements and notifications can arrive without limit, so
+          // only they are dropped once the queue is full. Connection changes
+          // and errors are few, and a plugin may be waiting for one.
+          if (
+            startupBleEvents.length < MAX_STARTUP_BLE_EVENTS ||
+            !isBleStreamEvent(event)
+          ) {
+            startupBleEvents.push(event)
+          } else if (!startupBleOverflowLogged) {
+            startupBleOverflowLogged = true
+            debug(
+              `[${pluginId}] more than ${MAX_STARTUP_BLE_EVENTS} BLE events during start(), dropping further advertisements and notifications`
+            )
+          }
+        }
+      })
+    }
+
     const result = await plugin.instance.exports.start(configJson)
 
     if (result !== 0) {
@@ -112,6 +159,9 @@ async function startWasmPluginInternal(
 
     setPluginStatus(plugin, 'running')
     plugin.statusMessage = 'Running'
+    for (const event of startupBleEvents.splice(0)) {
+      deliverBleEvent(event)
+    }
     plugin.crashCount = 0 // Reset crash count on successful start
     plugin.restartBackoff = 1000
 
@@ -176,12 +226,46 @@ async function startWasmPluginInternal(
 
     debug(`Successfully started WASM plugin: ${pluginId}`)
   } catch (error) {
+    closeAllBleForPlugin(pluginId)
     const errorMsg = error instanceof Error ? error.message : String(error)
     setPluginStatus(plugin, 'error')
     plugin.errorMessage = errorMsg
     debug(`Failed to start WASM plugin ${pluginId}: ${errorMsg}`)
     throw error
   }
+}
+
+function stopPollAndDeltas(pluginId: string): void {
+  const pollTimer = pollTimers.get(pluginId)
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimers.delete(pluginId)
+    debug(`Stopped poll timer for ${pluginId}`)
+  }
+
+  const deltaUnsubscriber = deltaUnsubscribers.get(pluginId)
+  if (deltaUnsubscriber) {
+    deltaUnsubscriber()
+    deltaUnsubscribers.delete(pluginId)
+    debug(`Stopped delta subscription for ${pluginId}`)
+  }
+}
+
+function cancelRestart(pluginId: string): void {
+  const timer = restartTimers.get(pluginId)
+  if (timer) {
+    clearTimeout(timer)
+    restartTimers.delete(pluginId)
+  }
+}
+
+// A plugin that is not running never went through stopWasmPlugin, so a
+// crashed one still holds its poll timer, delta listener, sockets and PUT
+// handlers.
+function releaseStoppedPlugin(plugin: WasmPlugin): void {
+  stopPollAndDeltas(plugin.id)
+  socketManager.closeAllForPlugin(plugin.id)
+  cleanupWasmPutHandlers(plugin.packageName)
 }
 
 /**
@@ -196,28 +280,8 @@ export async function stopWasmPlugin(pluginId: string): Promise<void> {
   debug(`Stopping WASM plugin: ${pluginId}`)
 
   try {
-    // Cancel any pending restart timers
-    const timer = restartTimers.get(pluginId)
-    if (timer) {
-      clearTimeout(timer)
-      restartTimers.delete(pluginId)
-    }
-
-    // Cancel any poll timers
-    const pollTimer = pollTimers.get(pluginId)
-    if (pollTimer) {
-      clearInterval(pollTimer)
-      pollTimers.delete(pluginId)
-      debug(`Stopped poll timer for ${pluginId}`)
-    }
-
-    // Unsubscribe from delta events
-    const deltaUnsubscriber = deltaUnsubscribers.get(pluginId)
-    if (deltaUnsubscriber) {
-      deltaUnsubscriber()
-      deltaUnsubscribers.delete(pluginId)
-      debug(`Stopped delta subscription for ${pluginId}`)
-    }
+    cancelRestart(pluginId)
+    stopPollAndDeltas(pluginId)
 
     if (plugin.instance) {
       // Call plugin stop()
@@ -241,6 +305,8 @@ export async function stopWasmPlugin(pluginId: string): Promise<void> {
     setPluginStatus(plugin, 'error')
     plugin.errorMessage = errorMsg
     throw error
+  } finally {
+    closeAllBleForPlugin(pluginId)
   }
 }
 
@@ -259,9 +325,13 @@ export async function unloadWasmPlugin(
   debug(`Unloading WASM plugin: ${pluginId}`)
 
   try {
+    // A pending crash restart would start the unloaded plugin again
+    cancelRestart(pluginId)
     // Stop the plugin first if running
     if (plugin.status === 'running') {
       await stopWasmPlugin(pluginId)
+    } else {
+      releaseStoppedPlugin(plugin)
     }
     cleanupWasmPutHandlers(plugin.packageName)
 
@@ -336,11 +406,11 @@ export async function reloadWasmPlugin(
   debug(`Reloading WASM plugin: ${pluginId}`)
 
   try {
-    const wasRunning = plugin.status === 'running'
-
-    // Stop the plugin
-    if (wasRunning) {
+    if (plugin.status === 'running') {
       await stopWasmPlugin(pluginId)
+    } else {
+      // the start below would otherwise add a second set beside them
+      releaseStoppedPlugin(plugin)
     }
 
     // Save current configuration
@@ -348,7 +418,7 @@ export async function reloadWasmPlugin(
 
     // Reload WASM module
     const runtime = getWasmRuntime()
-    await runtime.reloadPlugin(pluginId)
+    await runtime.reloadPlugin(pluginId, app)
 
     // Get new instance
     const newInstance = runtime.getInstance(pluginId)
@@ -357,13 +427,18 @@ export async function reloadWasmPlugin(
     }
 
     plugin.instance = newInstance
+    // The endpoints and their access levels come from the binary just loaded
+    if (!setupPluginSpecificRoutes(app, plugin)) {
+      throw new Error('cannot read the HTTP endpoints it declares')
+    }
 
     // Update schema from new instance
     const schemaJson = newInstance.exports.schema()
     plugin.schema = schemaJson ? JSON.parse(schemaJson) : {}
 
-    // Restart if it was running
-    if (wasRunning) {
+    // An enabled plugin that a failed reload left in error starts again
+    // once a reload succeeds
+    if (plugin.enabled) {
       await startWasmPlugin(app, pluginId)
     }
 
