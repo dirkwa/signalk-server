@@ -26,8 +26,12 @@ describe('a listener added to the app itself', () => {
     const wrapped = wrapEmitter(app)
     app.on = wrapped.addListener
     addAndRemove(app)
-    // queryObjects counts after a full garbage collection.
-    expect(queryObjects(Held)).to.equal(0)
+    // queryObjects counts after a full garbage collection, while the app and
+    // its wrapper, read below, are still in use.
+    const held = queryObjects(Held)
+    expect(app.listenerCount('serverlog')).to.equal(0)
+    expect(wrapped.getEventRoutingData().events.length).to.be.above(0)
+    expect(held).to.equal(0)
   })
 
   it('is still listed in the event routing data', () => {
@@ -39,5 +43,18 @@ describe('a listener added to the app itself', () => {
       .getEventRoutingData()
       .events.find((e: { event: string }) => e.event === 'serverlog')
     expect(routing.listeners).to.deep.equal({ NO_LISTENER_ID: true })
+  })
+
+  it('is not listed when the app refuses it', () => {
+    const app = new EventEmitter()
+    const wrapped = wrapEmitter(app)
+    app.on = wrapped.addListener
+    expect(() =>
+      app.on('serverlog', undefined as unknown as () => void)
+    ).to.throw()
+    const routing = wrapped
+      .getEventRoutingData()
+      .events.find((e: { event: string }) => e.event === 'serverlog')
+    expect(routing).to.equal(undefined)
   })
 })

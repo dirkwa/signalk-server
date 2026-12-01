@@ -434,8 +434,9 @@ export function wrapEmitter(targetEmitter: EventEmitter): WrappedEmitter {
     // are removed together, and the app's own removeListener would leave a
     // tracked one reachable for good.
     addListener: (eventName: EventName, listener: (...args: any[]) => void) => {
+      const emitter = targetAddListener(eventName, listener)
       noteListener('NO_LISTENER_ID' as ListenerId, eventName)
-      return targetAddListener(eventName, listener)
+      return emitter
     },
 
     bindMethodsById: (actorId: EventsActorId) => {
