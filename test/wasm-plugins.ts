@@ -7,7 +7,7 @@
  * 3. Appear in the plugins API endpoint
  * 4. Can be enabled and started
  * 5. Stream Server-Sent Events pushed by the plugin
- * 5. Get their persistent VFS as WASI preopen when enabled at boot
+ * 6. Get their persistent VFS as WASI preopen when enabled at boot
  *
  * Note: These tests require the example plugin to be pre-built.
  * Run from repo root: npm run build:all (which includes WASM examples)

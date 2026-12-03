@@ -87,6 +87,8 @@ import { Value } from '@sinclair/typebox/value'
 import { HullTypeSchema, type HullType } from '@signalk/server-api/typebox'
 import { ManufacturerCodeValues } from '@canboat/ts-pgns'
 
+const MAX_RATE_LIMIT_WINDOW_MS = 2 ** 31 - 1
+
 const readdir = util.promisify(fs.readdir)
 const debug = createDebug('signalk-server:serverroutes')
 
@@ -311,7 +313,13 @@ function getHttpRateLimitOverridesFromEnv(): HttpRateLimitOverrides {
 
     const key = part.slice(0, eqIndex).trim().toLowerCase()
     const value = part.slice(eqIndex + 1).trim()
-    const parsed = Number.parseInt(value, 10)
+    const parsed = Number(value)
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) continue
+    if (
+      (key === 'windowms' || key === 'window') &&
+      parsed > MAX_RATE_LIMIT_WINDOW_MS
+    )
+      continue
 
     if ((key === 'windowms' || key === 'window') && Number.isFinite(parsed)) {
       overrides = { ...overrides, windowMs: parsed }
@@ -863,13 +871,19 @@ module.exports = function (
     apiLimiter,
     (req: Request, res: Response) => {
       queryRequest(req.params.id)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .then((reply: any) => {
-          res.json(reply)
-        })
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .catch((err: any) => {
-          console.log(err)
+        .then(
+          (reply) => {
+            res.json(reply)
+          },
+          (err: Error) => {
+            res.status(404)
+            res
+              .type('text/plain')
+              .send(`Unable to check request: ${err.message}`)
+          }
+        )
+        .catch((err: Error) => {
+          console.error(err)
           res.status(500)
           res.type('text/plain').send(`Unable to check request: ${err.message}`)
         })

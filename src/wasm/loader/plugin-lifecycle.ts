@@ -257,6 +257,10 @@ async function startWasmPluginInternal(
     unregisterFromServer(plugin)
     closeSockets(plugin)
     closeAllBleForPlugin(pluginId)
+    // A failed start is never followed by a stop, so release what start()
+    // got as far as registering or opening
+    unregisterFromServer(plugin)
+    closeSockets(plugin)
     const errorMsg = error instanceof Error ? error.message : String(error)
     setPluginStatus(plugin, 'error')
     plugin.errorMessage = errorMsg
@@ -290,12 +294,12 @@ function cancelRestart(pluginId: string): void {
 }
 
 // A plugin that is not running never went through stopWasmPlugin, so a
-// crashed one still holds its poll timer, delta listener, sockets and PUT
-// handlers.
+// crashed one still holds its poll timer, delta listener, sockets, PUT
+// handlers and providers.
 function releaseStoppedPlugin(plugin: WasmPlugin): void {
   stopPollAndDeltas(plugin.id)
-  socketManager.closeAllForPlugin(plugin.id)
-  cleanupWasmPutHandlers(plugin.packageName)
+  unregisterFromServer(plugin)
+  closeSockets(plugin)
 }
 
 /**
