@@ -33,6 +33,7 @@ export interface AppInfo {
   installedScreenshotUrls?: string[]
   official?: boolean
   deprecated?: boolean
+  deprecationMessage?: string
   isWasm?: boolean
   githubUrl?: string
   issuesUrl?: string
@@ -222,6 +223,7 @@ export interface Plugin {
 }
 
 export interface Webapp {
+  signalk?: { displayName?: string; [key: string]: unknown }
   name: string
   description?: string
   [key: string]: unknown

@@ -49,7 +49,8 @@ import {
   RouteAccessLevel,
   RoutePermission,
   PluginWebSocketServer,
-  EnhancedDisplayUnits
+  EnhancedDisplayUnits,
+  SKVersion
 } from '@signalk/server-api'
 import { getLogger } from '@signalk/streams/logging'
 import express, { IRouter, Request, RequestHandler, Response } from 'express'
@@ -81,7 +82,12 @@ import {
   ConnectionWriteEvent
 } from '../deltastats'
 import { EventsActorId } from '../events'
-import { importOrRequire, modulesWithKeyword, NpmPackageData } from '../modules'
+import {
+  getNodeModulesNextToApp,
+  importOrRequire,
+  modulesWithKeyword,
+  NpmPackageData
+} from '../modules'
 
 const put = require('../put')
 const _putPath = put.putPath
@@ -200,6 +206,14 @@ module.exports = (theApp: any) => {
     }
   }
   const appNodeModules = path.join(theApp.config.appPath, 'node_modules/')
+  const nodeModulesNextToApp = getNodeModulesNextToApp(theApp.config.appPath)
+  const { dependencies = {}, optionalDependencies = {} } = require(
+    path.resolve(theApp.config.appPath, 'package.json')
+  )
+  const declaredDependencies = new Set([
+    ...Object.keys(dependencies),
+    ...Object.keys(optionalDependencies)
+  ])
 
   // Partitioned by plugin id so the dispatcher can tell a plugin that does
   // not use registerWebSocket at all (leave the upgrade event to other
@@ -405,7 +419,11 @@ module.exports = (theApp: any) => {
   }
 
   function isBundledPlugin(plugin: PluginInfo) {
-    return plugin.packageLocation === appNodeModules
+    return (
+      plugin.packageLocation === appNodeModules ||
+      (plugin.packageLocation === nodeModulesNextToApp &&
+        declaredDependencies.has(plugin.packageName))
+    )
   }
 
   function getPluginResponseInfo(plugin: PluginInfo, providerStatus: any) {
@@ -584,7 +602,7 @@ module.exports = (theApp: any) => {
     const pluginsLoggingEnabled =
       _.isUndefined(app.config.settings.enablePluginLogging) ||
       app.config.settings.enablePluginLogging
-    return (providerId: string, data: any) => {
+    return (providerId: string, data: any, skVersion?: SKVersion) => {
       const plugin = app.pluginsMap[id]
       if (
         !_.isUndefined(plugin) &&
@@ -596,7 +614,7 @@ module.exports = (theApp: any) => {
         }
         plugin.logger(data)
       }
-      app.handleMessage(id, data)
+      app.handleMessage(id, data, skVersion)
     }
   }
 
@@ -799,16 +817,19 @@ module.exports = (theApp: any) => {
     plugin: PluginInfo,
     location: string,
     configuration: any,
-    restart: (newConfiguration: any) => void
+    restart: (newConfiguration: any) => void,
+    applyDebugSetting = true
   ) {
     debug('Starting plugin %s from %s', plugin.name, location)
     try {
       app.setPluginStatus(plugin.id, null)
 
-      if (plugin.enableDebug) {
-        app.logging.addDebug(plugin.packageName)
-      } else {
-        app.logging.removeDebug(plugin.packageName)
+      if (applyDebugSetting) {
+        if (plugin.enableDebug) {
+          app.logging.addDebug(plugin.packageName)
+        } else {
+          app.logging.removeDebug(plugin.packageName)
+        }
       }
 
       let safeConfiguration = configuration
@@ -1353,7 +1374,14 @@ module.exports = (theApp: any) => {
           console.error(err)
         } else {
           stopPlugin(plugin, 'restart').then(() => {
-            doPluginStart(app, plugin, location, newConfiguration, restart)
+            doPluginStart(
+              app,
+              plugin,
+              location,
+              newConfiguration,
+              restart,
+              false
+            )
             emitPluginsChanged()
           })
         }
@@ -1387,7 +1415,8 @@ module.exports = (theApp: any) => {
         plugin,
         location,
         startupOptions.configuration,
-        restart
+        restart,
+        !app.logging.getDebugSettings().rememberDebug
       )
     }
     plugin.enableLogging = startupOptions.enableLogging

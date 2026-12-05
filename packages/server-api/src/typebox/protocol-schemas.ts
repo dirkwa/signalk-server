@@ -264,7 +264,26 @@ export const MetaValueSchema = Type.Object(
     displayScale: Type.Optional(
       Type.Object({
         lower: Type.Number({ description: 'Lower bound of display scale' }),
-        upper: Type.Number({ description: 'Upper bound of display scale' })
+        upper: Type.Number({ description: 'Upper bound of display scale' }),
+        type: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal('linear'),
+              Type.Literal('logarithmic'),
+              Type.Literal('power'),
+              Type.Literal('squareroot')
+            ],
+            {
+              description:
+                'Scale type used to map values onto the display range'
+            }
+          )
+        ),
+        power: Type.Optional(
+          Type.Number({
+            description: 'Exponent used when type is power'
+          })
+        )
       })
     ),
     zones: Type.Optional(
@@ -388,6 +407,8 @@ export const SourceSchema = Type.Object(
 )
 export type Source = Static<typeof SourceSchema>
 
+// @see specification/schemas/groups/notifications.json#/definitions/notification
+
 /**
  * Notification payload — state, method, message, and optional position/status.
  */
@@ -400,6 +421,12 @@ export const NotificationSchema = Type.Object(
     message: Type.String({
       description: 'Message to display or speak'
     }),
+    location: Type.Optional(
+      Type.String({
+        description:
+          "The location or part of the vessel where the notification originates from, for display purposes (e.g. 'Engine Room'). Not the vessel's geographic position."
+      })
+    ),
     status: Type.Optional(AlarmStatusSchema),
     position: Type.Optional(
       Type.Ref(PositionSchema, {

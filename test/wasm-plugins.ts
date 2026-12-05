@@ -6,6 +6,7 @@
  * 2. Are discovered and loaded by the server
  * 3. Appear in the plugins API endpoint
  * 4. Can be enabled and started
+ * 5. Get their persistent VFS as WASI preopen when enabled at boot
  *
  * Note: These tests require the example plugin to be pre-built.
  * Run from repo root: npm run build:all (which includes WASM examples)
@@ -15,8 +16,30 @@ import { expect } from 'chai'
 import fs from 'fs'
 import path from 'path'
 import { execSync } from 'child_process'
+import type { EventEmitter } from 'events'
 import { freeport } from './ts-servertestutilities'
-import { startServerP, serverTestConfigDirectory } from './servertestutilities'
+import {
+  startServerP,
+  serverTestConfigDirectory,
+  getReadOnlyToken,
+  getWriteToken,
+  getAdminToken
+} from './servertestutilities'
+import type { PluginRoutePermission, SecurityStrategy } from '../src/security'
+import {
+  getWasmPlugin,
+  handleWasmPluginCrash,
+  reloadWasmPlugin,
+  unloadWasmPlugin
+} from '../dist/wasm/loader'
+import { socketManager } from '../dist/wasm/bindings/socket-manager'
+import { createEnvImports } from '../src/wasm/bindings/env-imports'
+import net from 'net'
+import { WasmPlugin } from '../src/wasm/loader/types'
+import { WasmCapabilities, WasmPluginInstance } from '../src/wasm/types'
+import { wasmPlugins } from '../src/wasm/loader/plugin-registry'
+import { stopWasmPlugin } from '../src/wasm/loader/plugin-lifecycle'
+import { tcpSocketManager } from '../src/wasm/bindings/socket-manager'
 
 interface PluginInfo {
   id: string
@@ -33,12 +56,46 @@ interface PluginInfo {
 interface ServerInstance {
   stop: () => Promise<void>
   app: {
+    handleMessage: (providerId: string, delta: object) => void
     config: {
+      configPath: string
       settings: {
         port: number
       }
     }
+    signalk: EventEmitter
+    pluginsMap: Record<string, { instance: { vfsRoot: string } | null }>
   }
+}
+
+const wasmServerConfig = {
+  settings: {
+    interfaces: {
+      plugins: true,
+      wasm: true
+    }
+  }
+}
+
+const INSTANCE_POLL_ATTEMPTS = 40
+const INSTANCE_POLL_INTERVAL_MS = 50
+
+/**
+ * Plugin registration finishes after the server has started, so wait for
+ * the plugin's WASM instance to appear in pluginsMap before asserting on it.
+ */
+async function waitForPluginInstance(
+  pluginsMap: ServerInstance['app']['pluginsMap'],
+  pluginId: string
+) {
+  for (
+    let i = 0;
+    i < INSTANCE_POLL_ATTEMPTS && !pluginsMap[pluginId]?.instance;
+    i++
+  ) {
+    await new Promise((r) => setTimeout(r, INSTANCE_POLL_INTERVAL_MS))
+  }
+  return pluginsMap[pluginId]?.instance
 }
 
 // Use the same config directory as startServerP to ensure plugins are discovered
@@ -53,6 +110,48 @@ const examplePluginDir = path.join(
 )
 
 const wasmPath = path.join(examplePluginDir, 'plugin.wasm')
+
+const examplePluginId = '_signalk_example-hello-assemblyscript'
+
+/**
+ * Where the example plugin is linked so plugin discovery finds it;
+ * startServerP points SIGNALK_NODE_CONFIG_DIR at serverTestConfigDirectory().
+ */
+function examplePluginLinkPath(): string {
+  return path.join(
+    testConfigDirectory(),
+    'node_modules',
+    '@signalk',
+    'example-hello-assemblyscript'
+  )
+}
+
+/**
+ * Symlink the built example plugin into the test config's node_modules,
+ * replacing any stale link. Requires the build test to have produced the
+ * .wasm binary first.
+ */
+function linkExamplePlugin(): void {
+  if (!fs.existsSync(wasmPath)) {
+    throw new Error(
+      'WASM file does not exist. Build verification test should have created it.'
+    )
+  }
+  const pluginDest = examplePluginLinkPath()
+  fs.mkdirSync(path.dirname(pluginDest), { recursive: true })
+  if (fs.existsSync(pluginDest)) {
+    fs.rmSync(pluginDest, { recursive: true, force: true })
+  }
+  fs.symlinkSync(examplePluginDir, pluginDest, 'dir')
+}
+
+/** Remove the example plugin link so later suites start from a clean config. */
+function unlinkExamplePlugin(): void {
+  const pluginDest = examplePluginLinkPath()
+  if (fs.existsSync(pluginDest)) {
+    fs.rmSync(pluginDest, { recursive: true, force: true })
+  }
+}
 
 describe('WASM Plugins', function () {
   this.timeout(60000) // WASM compilation and loading can take time
@@ -110,69 +209,21 @@ describe('WASM Plugins', function () {
   describe('Plugin loading', () => {
     let server: ServerInstance | null = null
 
-    before(async function () {
-      // Ensure WASM file exists before running loading tests
-      if (!fs.existsSync(wasmPath)) {
-        throw new Error(
-          'WASM file does not exist. Build verification test should have created it.'
-        )
-      }
-
-      // Create symlink to the example plugin in test config node_modules
-      // Note: startServerP sets SIGNALK_NODE_CONFIG_DIR to serverTestConfigDirectory()
-      const pluginDest = path.join(
-        testConfigDirectory(),
-        'node_modules',
-        '@signalk',
-        'example-hello-assemblyscript'
-      )
-
-      // Create @signalk directory if needed
-      const signalkDir = path.join(
-        testConfigDirectory(),
-        'node_modules',
-        '@signalk'
-      )
-      if (!fs.existsSync(signalkDir)) {
-        fs.mkdirSync(signalkDir, { recursive: true })
-      }
-
-      // Remove existing symlink/directory if present
-      if (fs.existsSync(pluginDest)) {
-        fs.rmSync(pluginDest, { recursive: true, force: true })
-      }
-
-      // Create symlink
-      fs.symlinkSync(examplePluginDir, pluginDest, 'dir')
+    before(function () {
+      linkExamplePlugin()
     })
 
     after(async function () {
       if (server) {
         await server.stop()
       }
-      // Clean up symlink
-      const pluginDest = path.join(
-        testConfigDirectory(),
-        'node_modules',
-        '@signalk',
-        'example-hello-assemblyscript'
-      )
-      if (fs.existsSync(pluginDest)) {
-        fs.rmSync(pluginDest, { recursive: true, force: true })
-      }
+      unlinkExamplePlugin()
     })
 
     it('discovers and registers WASM plugin', async function () {
       const port = await freeport()
 
-      server = await startServerP(port, false, {
-        settings: {
-          interfaces: {
-            plugins: true,
-            wasm: true
-          }
-        }
-      })
+      server = await startServerP(port, false, wasmServerConfig)
 
       // Poll until WASM plugin appears in the plugins list
       let wasmPlugin: PluginInfo | undefined
@@ -264,6 +315,42 @@ describe('WASM Plugins', function () {
         'Plugin should be enabled'
       )
     })
+
+    it('WASM plugin enabled at boot gets its persistent VFS as preopen', async function () {
+      const pluginId = '_signalk_example-hello-assemblyscript'
+      const configDataPath = path.join(
+        testConfigDirectory(),
+        'plugin-config-data'
+      )
+      if (server) {
+        await server.stop()
+        server = null
+      }
+      fs.mkdirSync(configDataPath, { recursive: true })
+      fs.writeFileSync(
+        path.join(configDataPath, `${pluginId}.json`),
+        JSON.stringify({ enabled: true, configuration: {} })
+      )
+      const restarted: ServerInstance = await startServerP(
+        await freeport(),
+        false,
+        wasmServerConfig
+      )
+      server = restarted
+
+      const instance = await waitForPluginInstance(
+        restarted.app.pluginsMap,
+        pluginId
+      )
+      const vfsRoot = path.join(
+        restarted.app.config.configPath,
+        'plugin-config-data',
+        pluginId,
+        'vfs'
+      )
+      expect(instance?.vfsRoot).to.equal(vfsRoot)
+      expect(fs.existsSync(vfsRoot), 'VFS root should exist').to.equal(true)
+    })
   })
 
   describe('Scoped package name', () => {
@@ -300,6 +387,8 @@ export function plugin_start(configPtr: usize, configLen: usize): i32 {
   setStatus('read:' + config + ' saved:' + saved.toString() + ' socket:' + (socket > 0 ? 'ok' : 'failed'))
   return 0
 }
+
+export function delta_handler(delta: string): void {}
 
 export function plugin_stop(): i32 {
   return 0
@@ -472,6 +561,8 @@ export function handle_${build}(requestPtr: usize, requestLen: usize): string {
   return '{"statusCode":200,"body":"${build}"}'
 }
 
+export function delta_handler(delta: string): void {}
+
 export function plugin_stop(): i32 {
   return 0
 }
@@ -597,6 +688,19 @@ export function plugin_stop(): i32 {
       expect((await metaOne.json()).supportsPut).to.equal(false)
     })
 
+    it('serves the endpoints of the binary a reload loads', async function () {
+      expect(await reload('two')).to.equal(200)
+      expect(await waitForStatus('build two')).to.equal('build two')
+
+      buildProbe('five')
+      await reloadWasmPlugin(server!.app, packageName)
+
+      const five = await getBuildEndpoint('five')
+      expect(five.status).to.equal(200)
+      expect(await five.text()).to.equal('five')
+      expect((await getBuildEndpoint('two')).status).to.equal(404)
+    })
+
     /** Rebuild the probe as `build`, then disable and enable it */
     async function reload(
       build: string,
@@ -631,6 +735,612 @@ export function plugin_stop(): i32 {
 
       await expectBuildTwoRunning()
       expect((await getBuildEndpoint('four')).status).to.equal(404)
+    })
+
+    it('reports a reload whose binary declares malformed endpoints', async function () {
+      expect(await reload('two')).to.equal(200)
+      expect(await waitForStatus('build two')).to.equal('build two')
+
+      buildProbe('six', undefined, '[{not json')
+      let failure: unknown
+      await reloadWasmPlugin(server!.app, packageName).catch((error) => {
+        failure = error
+      })
+
+      expect(String(failure)).to.contain('HTTP endpoints')
+      expect((await getBuildEndpoint('two')).status).to.equal(404)
+      expect((await getBuildEndpoint('six')).status).to.equal(404)
+
+      buildProbe('seven')
+      await reloadWasmPlugin(server!.app, packageName)
+      expect(getWasmPlugin(packageName)?.status).to.equal('running')
+      expect((await getBuildEndpoint('seven')).status).to.equal(200)
+    })
+
+    it('keeps one delta listener when a crashed plugin is restarted', async function () {
+      expect(await reload('two')).to.equal(200)
+      expect(await waitForStatus('build two')).to.equal('build two')
+      const listeners = server!.app.signalk.listenerCount('delta')
+
+      getWasmPlugin(packageName)!.status = 'crashed'
+      await reloadWasmPlugin(server!.app, packageName)
+
+      expect(getWasmPlugin(packageName)?.status).to.equal('running')
+      expect(server!.app.signalk.listenerCount('delta')).to.equal(listeners)
+    })
+
+    it('closes the sockets of a crashed plugin before restarting it', async function () {
+      expect(await reload('two')).to.equal(200)
+      expect(await waitForStatus('build two')).to.equal('build two')
+      const closedFor: string[] = []
+      const closeAllForPlugin = socketManager.closeAllForPlugin
+      socketManager.closeAllForPlugin = (pluginId: string) => {
+        closedFor.push(pluginId)
+        closeAllForPlugin.call(socketManager, pluginId)
+      }
+      try {
+        getWasmPlugin(packageName)!.status = 'crashed'
+        await reloadWasmPlugin(server!.app, packageName)
+      } finally {
+        socketManager.closeAllForPlugin = closeAllForPlugin
+      }
+
+      expect(closedFor).to.deep.equal([packageName])
+    })
+
+    it('drops the PUT handlers of a crashed plugin when it is restarted', async function () {
+      expect(await reload('two')).to.equal(200)
+      expect(await waitForStatus('build two')).to.equal('build two')
+      expect(await putStatus('two')).to.equal(200)
+
+      buildProbe('eight')
+      getWasmPlugin(packageName)!.status = 'crashed'
+      await reloadWasmPlugin(server!.app, packageName)
+
+      expect((await getBuildEndpoint('eight')).status).to.equal(200)
+      expect(await putStatus('two')).to.equal(405)
+    })
+
+    // Last in this block: the probe stays unloaded
+    it('does not restart a crashed plugin after it was unloaded', async function () {
+      expect(await reload('two')).to.equal(200)
+      expect(await waitForStatus('build two')).to.equal('build two')
+      const plugin = getWasmPlugin(packageName)!
+
+      await handleWasmPluginCrash(server!.app, packageName, new Error('probe'))
+      const backoff = plugin.restartBackoff
+      await unloadWasmPlugin(server!.app, packageName)
+      await new Promise((resolve) => setTimeout(resolve, backoff + 500))
+
+      expect(plugin.status).to.equal('stopped')
+      expect(plugin.statusMessage).to.equal('Unloaded')
+    })
+  })
+
+  describe('Endpoint access levels', () => {
+    // The example plugin's endpoints as the loader records them
+    const EXAMPLE_PERMISSIONS: PluginRoutePermission[] = [
+      { method: 'GET', path: '/api/info', permission: 'readonly' },
+      { method: 'GET', path: '/api/about', permission: 'readwrite' },
+      { method: 'GET', path: '/api/status', permission: 'admin' }
+    ]
+    let server: ServerInstance | null = null
+    let url: string
+    let readToken: string
+    let writeToken: string
+    let adminToken: string
+
+    before(async function () {
+      linkExamplePlugin()
+      const port = await freeport()
+      url = `http://0.0.0.0:${port}`
+      server = await startServerP(port, true, {
+        settings: {
+          interfaces: {
+            plugins: true,
+            wasm: true
+          }
+        }
+      })
+      readToken = await getReadOnlyToken(server)
+      writeToken = await getWriteToken(server)
+      adminToken = await getAdminToken(server)
+
+      const enableResponse = await fetch(
+        `${url}/skServer/plugins/${examplePluginId}/config`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ enabled: true, configuration: {} })
+        }
+      )
+      expect(enableResponse.status).to.equal(200)
+    })
+
+    after(async function () {
+      if (server) {
+        await server.stop()
+      }
+      unlinkExamplePlugin()
+    })
+
+    function getEndpoint(route: string, token?: string): Promise<Response> {
+      return fetch(`${url}/plugins/${examplePluginId}${route}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      })
+    }
+
+    it('readonly user can access an endpoint declared readonly', async function () {
+      const response = await getEndpoint('/api/info', readToken)
+      expect(response.status).to.equal(200)
+      const body = await response.json()
+      expect(body.language).to.equal('AssemblyScript')
+    })
+
+    it('readwrite user can access an endpoint declared readonly', async function () {
+      const response = await getEndpoint('/api/info', writeToken)
+      expect(response.status).to.equal(200)
+    })
+
+    it('unauthenticated request is denied an endpoint declared readonly', async function () {
+      const response = await getEndpoint('/api/info')
+      expect(response.status).to.equal(401)
+    })
+
+    it('readonly user is denied an endpoint declared readwrite', async function () {
+      const response = await getEndpoint('/api/about', readToken)
+      expect(response.status).to.equal(401)
+    })
+
+    it('readwrite user can access an endpoint declared readwrite', async function () {
+      const response = await getEndpoint('/api/about', writeToken)
+      expect(response.status).to.equal(200)
+    })
+
+    it('readonly user is denied an endpoint without an access level', async function () {
+      const response = await getEndpoint('/api/status', readToken)
+      expect(response.status).to.equal(401)
+    })
+
+    it('admin can access an endpoint without an access level', async function () {
+      const response = await getEndpoint('/api/status', adminToken)
+      expect(response.status).to.equal(200)
+    })
+
+    it('a new declaration replaces the access levels of the previous one', async function () {
+      const strategy = (
+        server!.app as unknown as { securityStrategy: SecurityStrategy }
+      ).securityStrategy
+      strategy.replacePluginRoutePermissions!(examplePluginId, [
+        { method: 'GET', path: '/api/about', permission: 'readonly' }
+      ])
+      try {
+        expect((await getEndpoint('/api/info', readToken)).status).to.equal(401)
+        expect((await getEndpoint('/api/about', readToken)).status).to.equal(
+          200
+        )
+      } finally {
+        strategy.replacePluginRoutePermissions!(
+          examplePluginId,
+          EXAMPLE_PERMISSIONS
+        )
+      }
+      expect((await getEndpoint('/api/info', readToken)).status).to.equal(200)
+    })
+
+    it('an admin-only endpoint stays admin-only before a readonly pattern', async function () {
+      const strategy = (
+        server!.app as unknown as { securityStrategy: SecurityStrategy }
+      ).securityStrategy
+      strategy.replacePluginRoutePermissions!(examplePluginId, [
+        { method: 'GET', path: '/api/status', permission: 'admin' },
+        { method: 'GET', path: '/api/:name', permission: 'readonly' }
+      ])
+      try {
+        expect((await getEndpoint('/api/status', readToken)).status).to.equal(
+          401
+        )
+        expect((await getEndpoint('/api/status', writeToken)).status).to.equal(
+          401
+        )
+        expect((await getEndpoint('/api/info', readToken)).status).to.equal(200)
+        expect((await getEndpoint('/api/status', adminToken)).status).to.equal(
+          200
+        )
+      } finally {
+        strategy.replacePluginRoutePermissions!(
+          examplePluginId,
+          EXAMPLE_PERMISSIONS
+        )
+      }
+    })
+
+    it('a declared pattern does not open the plugin configuration routes', async function () {
+      const strategy = (
+        server!.app as unknown as { securityStrategy: SecurityStrategy }
+      ).securityStrategy
+      strategy.replacePluginRoutePermissions!(examplePluginId, [
+        { method: 'GET', path: '/:name', permission: 'readonly' },
+        { method: 'POST', path: '/:name', permission: 'readonly' }
+      ])
+      try {
+        for (const [prefix, configPath] of [
+          ['', 'config'],
+          ['/skServer', 'config'],
+          ['/skServer', 'CONFIG'],
+          ['/skServer', 'Config']
+        ]) {
+          const save = await fetch(
+            `${url}${prefix}/plugins/${examplePluginId}/${configPath}`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${readToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({ enabled: false, configuration: {} })
+            }
+          )
+          expect(save.status).to.equal(401)
+          const read = await fetch(
+            `${url}${prefix}/plugins/${examplePluginId}/${configPath}`,
+            { headers: { Authorization: `Bearer ${readToken}` } }
+          )
+          expect(read.status).to.equal(401)
+        }
+      } finally {
+        strategy.replacePluginRoutePermissions!(
+          examplePluginId,
+          EXAMPLE_PERMISSIONS
+        )
+      }
+      expect((await getEndpoint('/api/info', readToken)).status).to.equal(200)
+    })
+
+    it('a disabled plugin no longer serves its endpoints', async function () {
+      const disableResponse = await fetch(
+        `${url}/skServer/plugins/${examplePluginId}/config`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ enabled: false, configuration: {} })
+        }
+      )
+      expect(disableResponse.status).to.equal(200)
+      expect((await getEndpoint('/api/info', readToken)).status).to.equal(404)
+      expect((await getEndpoint('/api/status', adminToken)).status).to.equal(
+        404
+      )
+    })
+  })
+
+  describe('sk_get_self_path binding', () => {
+    const PATH_PTR = 0
+    const BUF_PTR = 1024
+    const BUF_MAX_LEN = 4096
+    const SPEED = 3.5
+
+    let server: ServerInstance | null = null
+
+    /** Calls the binding the way a WASM guest would, via linear memory. */
+    function selfPathReader(dataRead: boolean): (skPath: string) => unknown {
+      const memory = new WebAssembly.Memory({ initial: 1 })
+      const imports = createEnvImports({
+        pluginId: 'self-path-test',
+        packageName: 'self-path-test',
+        capabilities: {
+          network: false,
+          storage: 'none',
+          dataRead,
+          dataWrite: false,
+          serialPorts: false,
+          putHandlers: false
+        },
+        app: server!.app,
+        memoryRef: { current: memory },
+        rawExports: { current: null },
+        asLoaderInstance: { current: null }
+      })
+      return (skPath: string) => {
+        const pathBytes = Buffer.from(skPath, 'utf8')
+        new Uint8Array(memory.buffer).set(pathBytes, PATH_PTR)
+        const len: number = imports.sk_get_self_path(
+          PATH_PTR,
+          pathBytes.length,
+          BUF_PTR,
+          BUF_MAX_LEN
+        )
+        if (len === 0) return undefined
+        return JSON.parse(
+          Buffer.from(memory.buffer, BUF_PTR, len).toString('utf8')
+        )
+      }
+    }
+
+    before(async function () {
+      const port = await freeport()
+      const started: ServerInstance = await startServerP(port, false)
+      server = started
+      started.app.handleMessage('test', {
+        updates: [
+          { values: [{ path: 'navigation.speedOverGround', value: SPEED }] }
+        ]
+      })
+    })
+
+    after(async function () {
+      if (server) {
+        await server.stop()
+      }
+    })
+
+    it('returns the self vessel value for a path', function () {
+      const result = selfPathReader(true)('navigation.speedOverGround') as {
+        value: number
+      }
+      expect(result.value).to.equal(SPEED)
+    })
+
+    it('returns nothing for a path without data', function () {
+      expect(selfPathReader(true)('navigation.courseOverGroundTrue')).to.equal(
+        undefined
+      )
+    })
+
+    it('returns nothing without the dataRead capability', function () {
+      expect(selfPathReader(false)('navigation.speedOverGround')).to.equal(
+        undefined
+      )
+    })
+  })
+
+  describe('Stopping a plugin', () => {
+    const pluginId = '_test_stop-cleanup'
+    const packageName = '@test/stop-cleanup'
+    const noCapabilities: WasmCapabilities = {
+      network: false,
+      storage: 'none',
+      dataRead: false,
+      dataWrite: false,
+      serialPorts: false,
+      putHandlers: false
+    }
+
+    /**
+     * Register a running plugin whose instance is a stub, so stopping it
+     * exercises only the host-side teardown.
+     */
+    function addStoppablePlugin(): void {
+      const plugin: WasmPlugin = {
+        id: pluginId,
+        name: 'stop cleanup',
+        type: 'wasm',
+        packageName,
+        version: '0.0.0',
+        enabled: true,
+        enableDebug: false,
+        keywords: [],
+        packageLocation: '',
+        configPath: '',
+        metadata: {
+          id: pluginId,
+          name: 'stop cleanup',
+          packageName,
+          version: '0.0.0',
+          wasmManifest: '',
+          capabilities: noCapabilities,
+          packageLocation: ''
+        },
+        instance: {
+          exports: { stop: () => 0 }
+        } as unknown as WasmPluginInstance,
+        status: 'running',
+        crashCount: 0,
+        restartBackoff: 0
+      }
+      wasmPlugins.set(pluginId, plugin)
+    }
+
+    afterEach(function () {
+      wasmPlugins.delete(pluginId)
+    })
+
+    it('closes TCP sockets the plugin opened', async function () {
+      addStoppablePlugin()
+      const server = net.createServer()
+      const peerClosed = new Promise<void>((resolve) => {
+        server.on('connection', (peer) => {
+          peer.on('close', () => resolve())
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve)
+      )
+      const { port } = server.address() as net.AddressInfo
+      const connected = new Promise<void>((resolve) =>
+        server.once('connection', () => resolve())
+      )
+
+      try {
+        const socketId = tcpSocketManager.createSocket(pluginId)
+        expect(tcpSocketManager.connect(socketId, '127.0.0.1', port)).to.equal(
+          0
+        )
+        await connected
+
+        await stopWasmPlugin(pluginId)
+
+        await peerClosed
+        expect(tcpSocketManager.isConnected(socketId)).to.equal(-1)
+      } finally {
+        server.close()
+      }
+    })
+
+    it('unregisters its PUT handlers', async function () {
+      addStoppablePlugin()
+      const registered = new Set<string>()
+      const app = {
+        registerActionHandler: (
+          context: string,
+          path: string,
+          source: string
+        ) => {
+          const key = `${context}/${path}/${source}`
+          registered.add(key)
+          return () => registered.delete(key)
+        }
+      }
+      const memory = new WebAssembly.Memory({ initial: 1 })
+      const context = Buffer.from('vessels.self')
+      const putPath = Buffer.from('electrical.switches.test.state')
+      // Past the end of the context string so the two do not overlap
+      const pathOffset = context.length
+      new Uint8Array(memory.buffer).set(context, 0)
+      new Uint8Array(memory.buffer).set(putPath, pathOffset)
+      const imports = createEnvImports({
+        pluginId,
+        packageName,
+        capabilities: { ...noCapabilities, putHandlers: true },
+        app,
+        memoryRef: { current: memory },
+        rawExports: { current: null },
+        asLoaderInstance: { current: null }
+      })
+
+      expect(
+        imports.sk_register_put_handler(
+          0,
+          context.length,
+          pathOffset,
+          putPath.length
+        )
+      ).to.equal(1)
+      expect(registered.size).to.equal(1)
+
+      await stopWasmPlugin(pluginId)
+
+      expect(registered.size).to.equal(0)
+    })
+  })
+
+  describe('Stopping a resource provider plugin', () => {
+    let server: ServerInstance | null = null
+    const providerDir = path.join(
+      __dirname,
+      '..',
+      'examples',
+      'wasm-plugins',
+      'example-routes-waypoints'
+    )
+    const providerPackageName = '@signalk/example-routes-waypoints'
+    const providerPluginId = '_signalk_example-routes-waypoints'
+    const providerLink = () =>
+      path.join(
+        testConfigDirectory(),
+        'node_modules',
+        '@signalk',
+        'example-routes-waypoints'
+      )
+
+    const providerPollAttempts = 40
+    const providerPollIntervalMs = 50
+
+    /** Ids of the plugins currently serving the routes resource type. */
+    async function routeProviders(port: number): Promise<string[]> {
+      const res = await fetch(
+        `http://0.0.0.0:${port}/signalk/v2/api/resources/routes/_providers`
+      )
+      expect(res.status).to.equal(200)
+      return res.json()
+    }
+
+    /** Enable or disable the provider plugin through the admin config API. */
+    async function setEnabled(port: number, enabled: boolean): Promise<void> {
+      const res = await fetch(
+        `http://0.0.0.0:${port}/skServer/plugins/${providerPluginId}/config`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled, configuration: {} })
+        }
+      )
+      expect(res.status).to.equal(200)
+    }
+
+    /**
+     * Poll the provider list until the predicate holds, since plugin start
+     * and stop complete asynchronously after the config request returns.
+     * Returns the last list seen so the caller asserts on it.
+     */
+    async function waitForProviders(
+      port: number,
+      predicate: (providers: string[]) => boolean
+    ): Promise<string[]> {
+      let providers = await routeProviders(port)
+      for (let i = 0; i < providerPollAttempts && !predicate(providers); i++) {
+        await new Promise((r) => setTimeout(r, providerPollIntervalMs))
+        providers = await routeProviders(port)
+      }
+      return providers
+    }
+
+    before(async function () {
+      if (!fs.existsSync(path.join(providerDir, 'node_modules'))) {
+        execSync('npm install', { cwd: providerDir, stdio: 'inherit' })
+      }
+      execSync('npm run build', { cwd: providerDir, stdio: 'inherit' })
+
+      const pluginDest = providerLink()
+      fs.mkdirSync(path.dirname(pluginDest), { recursive: true })
+      fs.rmSync(pluginDest, { recursive: true, force: true })
+      fs.symlinkSync(providerDir, pluginDest, 'dir')
+
+      const port = await freeport()
+      server = await startServerP(port, false, {
+        settings: {
+          interfaces: {
+            plugins: true,
+            wasm: true
+          }
+        }
+      })
+    })
+
+    after(async function () {
+      if (server) {
+        await server.stop()
+      }
+      fs.rmSync(providerLink(), { recursive: true, force: true })
+    })
+
+    it('is unlisted as a provider on stop and listed again on restart', async function () {
+      const port = server!.app.config.settings.port
+
+      await setEnabled(port, true)
+      const whileRunning = await waitForProviders(port, (p) =>
+        p.includes(providerPackageName)
+      )
+      expect(whileRunning).to.include(providerPackageName)
+
+      await setEnabled(port, false)
+      const afterStop = await waitForProviders(
+        port,
+        (p) => !p.includes(providerPackageName)
+      )
+      expect(afterStop).to.not.include(providerPackageName)
+
+      await setEnabled(port, true)
+      const afterRestart = await waitForProviders(port, (p) =>
+        p.includes(providerPackageName)
+      )
+      expect(afterRestart).to.include(providerPackageName)
     })
   })
 })

@@ -16,9 +16,11 @@ The available security options relate to:
 - **communications**: Network traffic is encrypted and the identity of the server verified to protect against eavesdropping.
 - **network services**: Control which of the server's services/interfaces are configured and active _(e.g. does it allow unsecured read/write over the network)_.
 
+A server without security gives everyone who can reach it full admin rights, including installing plugins, which run code on the server. Never make an unsecured server reachable from the internet. When it gets a request from an internet address, the server warns about it in its log and on the Dashboard. To reach the boat from ashore, use a VPN such as WireGuard or Tailscale rather than opening a port.
+
 ## Enabling Security
 
-When Signal K Server does not have security enabled, the `Login` option at the top right corner of the Admin UI will not be available.
+When Signal K Server does not have security enabled, the top right corner of the Admin UI shows `Enable Security` instead of `Login`.
 
 Security can be enabled in several ways:
 
@@ -150,6 +152,12 @@ Many wifi networks allow communication between all connected computers, so your 
 So in the case that your server has a manually configured connection for _NMEA0183 over UDP_, NMEA0183 data broadcast by other devices will be received and written into your SIgnal K data.
 
 NMEA0183 connections over TCP and UDP are inherently unsafe. There are no options for authentication and / or secure communication. In comparison Signal K over TLS and HTTP / WebSockets can provide secure, authenticated read and write access to your data.
+
+### Plain HTTP alongside SSL
+
+With SSL on, the HTTP port (3000 by default) only redirects to HTTPS. Some devices cannot follow that: a chartplotter (MFD) has no way to install a local certificate authority, so a self-signed or locally issued certificate leaves its Signal K tile blank.
+
+The _Server Settings_ option `httpAlongsideSsl` keeps serving the whole server, WebSockets included, as plain HTTP on the HTTP port, and points the Navico MFD tile there. Everything on that port is unencrypted, including logins and access tokens, for every device that can reach it. Session cookies set over plain HTTP are not marked `Secure`. With this option on, HTTPS responses carry `Strict-Transport-Security: max-age=0`, which clears a policy a browser received earlier; until such a browser opens the server over HTTPS once, it keeps rewriting `http://` to `https://` for that host name, and can still reach the plain port by IP address.
 
 ## Security Headers
 

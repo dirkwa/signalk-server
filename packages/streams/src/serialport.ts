@@ -1,6 +1,7 @@
 import { execSync } from 'child_process'
 import { Transform, TransformCallback } from 'stream'
 import shellescape from 'any-shell-escape'
+import Liner, { MAX_LINE_LENGTH } from './liner'
 import type { CreateDebug, DebugLogger } from './types'
 
 interface SerialStreamOptions {
@@ -30,6 +31,7 @@ export default class SerialStream extends Transform {
   private isFirstError = true
   private readonly maxPendingWrites: number
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null
+  private lineOverflowReported = false
 
   constructor(options: SerialStreamOptions) {
     super()
@@ -106,8 +108,6 @@ export default class SerialStream extends Transform {
     }
 
     const { SerialPort } = require('serialport') as typeof import('serialport')
-    const { ReadlineParser } =
-      require('@serialport/parser-readline') as typeof import('@serialport/parser-readline')
 
     this.serial = new SerialPort({
       path: this.options.device,
@@ -121,26 +121,37 @@ export default class SerialStream extends Transform {
         `Connected to ${this.options.device}`
       )
       this.isFirstError = true
-      const parser = new ReadlineParser()
+      this.lineOverflowReported = false
+      const parser = new Liner({
+        onLineOverflow: () => this.reportLineOverflow()
+      })
       this.serial!.pipe(parser).pipe(this)
     })
 
+    // Closing the port in end() emits close, or "Port is not open" if it
+    // never opened, and neither means the device went away.
     this.serial.on('error', (x: Error) => {
+      if (!this.reconnectEnabled) {
+        return
+      }
       this.options.app.setProviderError(this.options.providerId, x.message)
       if (this.isFirstError) {
         console.log(x.message)
       }
       this.debug(x.message)
       this.isFirstError = false
-      this.scheduleReconnect()
+      this.scheduleReconnect(x.message)
     })
 
-    this.serial.on('close', () => {
+    this.serial.on('close', (err?: Error | null) => {
+      if (!this.reconnectEnabled) {
+        return
+      }
       this.options.app.setProviderError(
         this.options.providerId,
         'Closed, reconnecting...'
       )
-      this.scheduleReconnect()
+      this.scheduleReconnect(err?.message ?? 'Closed')
     })
   }
 
@@ -160,17 +171,39 @@ export default class SerialStream extends Transform {
     encoding: BufferEncoding,
     done: TransformCallback
   ): void {
+    if (this.lineOverflowReported) {
+      this.lineOverflowReported = false
+      this.options.app.setProviderStatus(
+        this.options.providerId,
+        `Connected to ${this.options.device}`
+      )
+    }
     this.push(chunk)
     done()
   }
 
-  private scheduleReconnect(): void {
+  // Reported once per run of garbage so a continuous stream does not flood
+  // the provider status.
+  private reportLineOverflow(): void {
+    if (this.lineOverflowReported) {
+      return
+    }
+    this.lineOverflowReported = true
+    this.options.app.setProviderError(
+      this.options.providerId,
+      `No line delimiter received from ${this.options.device} within ${MAX_LINE_LENGTH} characters, discarding data. Check wiring and baud rate.`
+    )
+  }
+
+  // The retry message is the last error before the port reopens, so it
+  // becomes Last Error on reconnect; it carries the cause to keep that useful.
+  private scheduleReconnect(cause: string): void {
     this.reconnectDelay *= this.reconnectDelay < 60 * 1000 ? 1.5 : 1
     const msg = `Not connected (retry delay ${(
       this.reconnectDelay / 1000
-    ).toFixed(0)} s)`
+    ).toFixed(0)} s): ${cause}`
     this.debug(msg)
-    this.options.app.setProviderStatus(this.options.providerId, msg)
+    this.options.app.setProviderError(this.options.providerId, msg)
     this.reconnectTimeout = setTimeout(() => this.start(), this.reconnectDelay)
   }
 }

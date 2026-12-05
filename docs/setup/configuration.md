@@ -21,7 +21,7 @@ It is considered good practise to enable security and create an administrator ac
 
 If you ran the `signalk-server-setup` script, security will be enabled and you will be presented with a login screen when accessing the Admin UI.
 
-If the login screen is not displayed, click `Login` _(top right of screen)_ to display the prompt to create a user and password.
+If the login screen is not displayed, click `Enable Security` _(top right of screen)_ to display the prompt to create a user and password.
 
 Alternatively, from the menu select _Security -> Users_ and then:
 
@@ -56,6 +56,14 @@ To read data from a program of your own, see [Using your own program as a data s
 Please refer to the [Canboat PGN database](https://canboat.github.io/canboat/canboat.html) to see what PGNs are supported.
 
 Once your NMEA 2000 devices are connected, you can view and manage them from _Data -> Source Discovery_ in the Admin UI. See [NMEA 2000 Device Management](./n2k-device-management.md) for details on device discovery, instance editing, and conflict detection.
+
+### NMEA 2000 Options
+
+- _Filters_ - Remove messages from the Signal K data: from one device (enter just its address or CAN NAME), one PGN from all devices (enter just the PGN), or one PGN from one device (enter both). Unless _Drop filtered PGNs before decoding_ is on, Signal K still reads and decodes filtered messages, and plugins that use the raw NMEA 2000 data still see them.
+
+- _Drop filtered PGNs before decoding_ - For connections that decode with canboatjs, off by default, and recommended. Filters without an address or CAN NAME are then applied before Signal K decodes the message, which saves CPU on a busy network and matters on small devices such as a Raspberry Pi. On a _Canbus (canboatjs)_ connection they are applied at Linux kernel level, so Signal K never reads those messages. Leave it off only if a plugin or an output needs the filtered PGNs, such as NMEA 2000 over TCP or a logger of raw NMEA 2000 data. Filters with an address or CAN NAME are always applied after Signal K has decoded the message. Network management PGNs such as address claim are never dropped; the server log lists PGNs that can't be dropped this way. Needs canboatjs 4 or later; with an older one the server log says so, and the filters apply after decoding.
+
+- _Manufacturers_ - For connections that decode with canboatjs. Keep only the devices of the listed manufacturers (_Only devices of these manufacturers_), or drop those of the listed ones (_All devices except these manufacturers_). Pick the names from the list. A device's manufacturer comes from its address claim, or until then from its proprietary messages. Nothing from a device is used until its manufacturer is known, which is usually within seconds. Network messages such as address claims always come through, so the server keeps its own address on the bus. A filtered device is left out of the sources, but still shows up in _Source Discovery_. It applies while _Filters_ is enabled, and needs canboatjs 4 or later; with an older one the server log says the filter is off.
 
 **_NMEA0183_**: The processing of NMEA0183 sentences is done by [nmea0183-signalk](https://github.com/SignalK/signalk-parser-nmea0183)
 

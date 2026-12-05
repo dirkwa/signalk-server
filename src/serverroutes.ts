@@ -41,6 +41,7 @@ import util from 'util'
 import { mountSwaggerUi } from './api/swagger'
 import { serveStaticFiles } from './staticfiles'
 import {
+  BASE_DELTAS_SOURCE,
   ConfigApp,
   readDefaultsFile,
   sendBaseDeltas,
@@ -84,9 +85,31 @@ import {
 import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
 import { HullTypeSchema, type HullType } from '@signalk/server-api/typebox'
+import { ManufacturerCodeValues } from '@canboat/ts-pgns'
+
+const MAX_RATE_LIMIT_WINDOW_MS = 2 ** 31 - 1
 
 const readdir = util.promisify(fs.readdir)
 const debug = createDebug('signalk-server:serverroutes')
+
+// Resolved rather than joined to the server's own node_modules, as npm
+// hoists the admin UI next to the server when the server is installed as a
+// dependency (the Docker image runs `npm install signalk-server`).
+function getAdminUiPath() {
+  try {
+    return path.join(
+      path.dirname(require.resolve('@signalk/server-admin-ui/package.json')),
+      'public'
+    )
+  } catch (err) {
+    // An optional dependency, so it may not be installed at all.
+    debug(err)
+    return path.join(
+      __dirname,
+      '/../node_modules/@signalk/server-admin-ui/public'
+    )
+  }
+}
 
 // Schemas for the atomic priorities payload and its sub-documents. These are
 // the same shapes the delta engine and the persisted settings.json already
@@ -290,7 +313,13 @@ function getHttpRateLimitOverridesFromEnv(): HttpRateLimitOverrides {
 
     const key = part.slice(0, eqIndex).trim().toLowerCase()
     const value = part.slice(eqIndex + 1).trim()
-    const parsed = Number.parseInt(value, 10)
+    const parsed = Number(value)
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) continue
+    if (
+      (key === 'windowms' || key === 'window') &&
+      parsed > MAX_RATE_LIMIT_WINDOW_MS
+    )
+      continue
 
     if ((key === 'windowms' || key === 'window') && Number.isFinite(parsed)) {
       overrides = { ...overrides, windowMs: parsed }
@@ -411,17 +440,14 @@ module.exports = function (
     )
   }
 
+  const adminUiPath = getAdminUiPath()
+
   // Vite 8 (Rolldown) changed CSS url() rewriting for publicDir assets: the built CSS
   // references logos as url(public_src/img/...) which resolves to assets/public_src/img/
   // relative to the CSS file, not the actual img/ location. Serve default logos from there.
   app.use(
     '/admin/assets/public_src/img',
-    express.static(
-      path.join(
-        __dirname,
-        '/../node_modules/@signalk/server-admin-ui/public/img'
-      )
-    )
+    express.static(path.join(adminUiPath, 'img'))
   )
 
   // mount before the main /admin
@@ -440,11 +466,6 @@ module.exports = function (
       res.redirect(301, to)
     })
   }
-
-  const adminUiPath = path.join(
-    __dirname,
-    '/../node_modules/@signalk/server-admin-ui/public'
-  )
 
   function serveIndexWithAddonScripts(indexPath: string, res: Response) {
     fs.readFile(indexPath, (err, indexContent) => {
@@ -850,13 +871,19 @@ module.exports = function (
     apiLimiter,
     (req: Request, res: Response) => {
       queryRequest(req.params.id)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .then((reply: any) => {
-          res.json(reply)
-        })
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .catch((err: any) => {
-          console.log(err)
+        .then(
+          (reply) => {
+            res.json(reply)
+          },
+          (err: Error) => {
+            res.status(404)
+            res
+              .type('text/plain')
+              .send(`Unable to check request: ${err.message}`)
+          }
+        )
+        .catch((err: Error) => {
+          console.error(err)
           res.status(500)
           res.type('text/plain').send(`Unable to check request: ${err.message}`)
         })
@@ -878,6 +905,7 @@ module.exports = function (
           isUndefined(app.config.settings.enablePluginLogging) ||
           app.config.settings.enablePluginLogging,
         trustProxy: app.config.settings.trustProxy || false,
+        httpAlongsideSsl: app.config.settings.httpAlongsideSsl || false,
         useBLEManager:
           app.config.settings.bleApi?.localBluetoothManaged || false
       },
@@ -896,7 +924,11 @@ module.exports = function (
           app.config.settings.notifications?.manageNotifications ?? true
       },
       staleness: {
-        enforceDataTimeouts: app.config.settings.enforceDataTimeouts === true
+        enforceDataTimeouts: app.config.settings.enforceDataTimeouts === true,
+        // Sent as stored, so a settings page that echoes them back does not
+        // turn the server's defaults into saved values
+        useDefaultTimeouts: app.config.settings.useDefaultTimeouts,
+        defaultTimeout: app.config.settings.defaultTimeout
       }
     }
 
@@ -1173,6 +1205,11 @@ module.exports = function (
       updatedSettings.ssl = settings.options.ssl
     }
 
+    if (!isUndefined(settings.options.httpAlongsideSsl)) {
+      updatedSettings.httpAlongsideSsl =
+        settings.options.httpAlongsideSsl === true
+    }
+
     if (!isUndefined(settings.options.wsCompression)) {
       updatedSettings.wsCompression = settings.options.wsCompression
     }
@@ -1366,7 +1403,7 @@ module.exports = function (
     setString('name', newVessel.name)
     setString('mmsi', newVessel.mmsi)
 
-    if (newVessel.uuid && !self.mmsi) {
+    if (newVessel.uuid) {
       setString('uuid', newVessel.uuid)
     } else {
       delete self.uuid
@@ -1390,12 +1427,13 @@ module.exports = function (
       )
     }
 
-    if (newVessel.aisShipType) {
+    const shipType = Number(newVessel.aisShipType)
+    if (shipType) {
       set(data.vessels.self, 'design.aisShipType.value', {
-        name: getAISShipTypeName(newVessel.aisShipType),
-        id: Number(newVessel.aisShipType)
+        name: getAISShipTypeName(shipType),
+        id: shipType
       })
-    } else {
+    } else if (self.design) {
       delete self.design.aisShipType
     }
 
@@ -1448,7 +1486,7 @@ module.exports = function (
     app.config.vesselName = vessel.name
     de.setSelfValue('mmsi', vessel.mmsi)
     app.config.vesselMMSI = vessel.mmsi
-    if (vessel.uuid && !vessel.mmsi) {
+    if (vessel.uuid) {
       de.setSelfValue('uuid', vessel.uuid)
       app.config.vesselUUID = vessel.uuid
     } else {
@@ -1486,13 +1524,11 @@ module.exports = function (
         makeNumber(vessel.gpsFromCenter)
       )
     }
+    const shipType = Number(vessel.aisShipType)
     de.setSelfValue(
       'design.aisShipType',
-      !isUndefined(vessel.aisShipType)
-        ? {
-            name: getAISShipTypeName(vessel.aisShipType),
-            id: Number(vessel.aisShipType)
-          }
+      shipType
+        ? { name: getAISShipTypeName(shipType), id: shipType }
         : undefined
     )
     de.setSelfValue(
@@ -1515,7 +1551,14 @@ module.exports = function (
       }
     })
 
+    // Replaying the base deltas only sets the fields still there; a cleared
+    // one would keep its last value in the data model and the delta cache.
+    // The name is a plain field of the vessel there, not a source's leaf.
+    app.deltaCache.removeSource(BASE_DELTAS_SOURCE)
     sendBaseDeltas(app)
+    if (isUndefined(de.getSelfValue('name')) && app.signalk.self) {
+      delete app.signalk.self.name
+    }
 
     if (app.config.hasOldDefaults) {
       writeOldDefaults(req, res)
@@ -1823,6 +1866,19 @@ module.exports = function (
       listAllSerialPorts()
         .then((ports) => res.json(ports))
         .catch(next)
+    }
+  )
+
+  // The NMEA 2000 manufacturer names and codes, for a connection's
+  // manufacturer filter (canboat/canboatjs#588).
+  app.get(
+    `${SERVERROUTESPREFIX}/n2kManufacturers`,
+    (_req: Request, res: Response) => {
+      res.json(
+        Object.entries(ManufacturerCodeValues as Record<string, number>)
+          .map(([name, code]) => ({ name, code }))
+          .sort((a, b) => a.name.localeCompare(b.name))
+      )
     }
   )
 
@@ -2174,10 +2230,9 @@ module.exports = function (
 
   app.securityStrategy.addAdminWriteMiddleware(`${SERVERROUTESPREFIX}/debug`)
 
-  // Register middleware before the routes so every method picks up auth.
-  // Match the /priorities pattern: source topology is admin-only across
-  // the board. (GNSS antenna config has moved to the v2 sensors API.)
-  app.securityStrategy.addAdminMiddleware(
+  // The GNSS preferences page lists these for read-only users too; the
+  // same $source refs are already readable in the data model.
+  app.securityStrategy.addAdminWriteMiddleware(
     `${SERVERROUTESPREFIX}/positionSources`
   )
 

@@ -152,7 +152,7 @@ export default class DeltaCache {
     [context: string]: {
       [path: string]: string[]
     }
-  } = {}
+  } = Object.create(null)
   private sourcesCachePath: string | null = null
   private saveTimer: ReturnType<typeof setTimeout> | null = null
   private preferredSources: Map<string, SourceRef> = new Map()
@@ -206,7 +206,7 @@ export default class DeltaCache {
     // No fancy pruning, just clear & let it recreate.
     setInterval(
       () => {
-        this.cachedContextPaths = {}
+        this.cachedContextPaths = Object.create(null)
       },
       5 * 60 * 1000
     )
@@ -232,16 +232,13 @@ export default class DeltaCache {
     if (msg.path.length !== 0) {
       contextAndPathParts = contextAndPathParts.concat(msg.path.split('.'))
     }
-    // A prototype key anywhere in context or path must never be cached:
-    // this.cachedContextPaths['__proto__'] is Object.prototype, so the
-    // "create if missing" guard below would never fire and the write
-    // would land straight on the shared prototype. Return the parts
-    // uncached; getLeafObject rejects them too.
+    // A prototype key anywhere in context or path is never cached;
+    // getLeafObject rejects the parts too.
     if (contextAndPathParts.some((p) => FORBIDDEN_PATH_KEYS.has(p))) {
       return contextAndPathParts
     }
     if (!this.cachedContextPaths[msg.context]) {
-      this.cachedContextPaths[msg.context] = {}
+      this.cachedContextPaths[msg.context] = Object.create(null)
     }
     this.cachedContextPaths[msg.context][msg.path] = contextAndPathParts
     return contextAndPathParts
@@ -265,6 +262,9 @@ export default class DeltaCache {
     }
 
     const sourceRef = ensureHasDollarSource(msg)
+    if (FORBIDDEN_PATH_KEYS.has(sourceRef)) {
+      return
+    }
     const leaf = getLeafObject(
       this.cache,
       this.getContextAndPathParts(msg),
@@ -279,13 +279,6 @@ export default class DeltaCache {
     if (msg.path.length !== 0) {
       const isNewSource = !leaf[sourceRef]
       leaf[sourceRef] = msg
-      // The enforcer's own synthetic timeout delta loops back through
-      // here; letting it into onIncoming would record the timeout
-      // duration itself as an inter-arrival sample (skewing 'auto'
-      // derivation upward) and clear its own recovery marker.
-      if (!msg.state?.timedOut) {
-        this.app.stalenessEnforcer?.onIncoming(msg.context, msg.path, sourceRef)
-      }
       const prefKey = msg.context + '\0' + msg.path
       // The priority engine matches by canonical (canName) form. Store
       // the same canonical ref in preferredSources so the livePreferred
@@ -322,7 +315,10 @@ export default class DeltaCache {
       }
     } else if (msg.value) {
       _.keys(msg.value).forEach((key) => {
-        if (!leaf[key]) {
+        if (FORBIDDEN_PATH_KEYS.has(key)) {
+          return
+        }
+        if (!Object.hasOwn(leaf, key) || !leaf[key]) {
           leaf[key] = {}
         }
         leaf[key][sourceRef] = msg
@@ -618,8 +614,11 @@ export default class DeltaCache {
     for (const update of delta.updates) {
       if (!('values' in update) || !update.values) continue
       const sourceRef: SourceRef = update.$source
+      if (FORBIDDEN_PATH_KEYS.has(sourceRef)) continue
       if (sourceMeta && typeof sourceRef === 'string' && sourceRef.length > 0) {
-        let meta = sourceMeta[sourceRef]
+        let meta = Object.hasOwn(sourceMeta, sourceRef)
+          ? sourceMeta[sourceRef]
+          : undefined
         if (!meta) {
           meta = sourceMeta[sourceRef] = { lastSeen: 0 }
         }
@@ -649,6 +648,20 @@ export default class DeltaCache {
         }
         const isNewSource = !leaf[sourceRef]
         leaf[sourceRef] = msg
+        // Every source's fresh value re-arms its timeout here, before the
+        // priority engine drops the non-winners: onValue sees only the
+        // winners, so a filtered-out source that recovers would otherwise
+        // never time out again. The enforcer's own synthetic timeout loops
+        // back through here too; letting it into onIncoming would record
+        // the timeout duration as an inter-arrival sample (skewing 'auto'
+        // derivation upward) and clear its own recovery marker.
+        if (!pathValue.state?.timedOut) {
+          this.app.stalenessEnforcer?.onIncoming(
+            delta.context,
+            pathValue.path,
+            sourceRef
+          )
+        }
         // Populate preferredSources so getCachedDeltas('preferred')
         // works correctly after restart/replay. Store the canonical
         // (canName) form to match onValue's writes; otherwise winners
@@ -1003,8 +1016,9 @@ export default class DeltaCache {
     // ≥2-source filter below; fan-out paths reuse this map when only
     // one source is currently emitting so the path keeps its group
     // affiliation in the priorities view.
-    const cachePublishers: Record<string, Set<string>> = {}
-    const result: Record<string, Set<string>> = {}
+    // Null-prototype: keyed by delta paths, which may name an inherited member.
+    const cachePublishers: Record<string, Set<string>> = Object.create(null)
+    const result: Record<string, Set<string>> = Object.create(null)
     if (selfBranch) {
       const walk = (node: any, pathParts: string[]) => {
         for (const key of Object.keys(node)) {
@@ -1186,8 +1200,9 @@ export default class DeltaCache {
     // Walk once to populate two views: per-source path history, and
     // per-path live publisher set. The latter is the same set of edges
     // computeGroups would build from multiSourcePaths.
-    const bySource: Record<string, Set<string>> = {}
-    const livePublishers: Record<string, Set<string>> = {}
+    // Null-prototype: keyed by delta paths, which may name an inherited member.
+    const bySource: Record<string, Set<string>> = Object.create(null)
+    const livePublishers: Record<string, Set<string>> = Object.create(null)
     const walk = (node: any, pathParts: string[]) => {
       for (const key of Object.keys(node)) {
         if (key === 'meta') continue
@@ -1222,7 +1237,9 @@ export default class DeltaCache {
 
     // pathsBySource history: every path each source has cached.
     // Inverted so per-path "all-time publishers" is O(1).
-    const pathPublishersAllTime: Record<string, Set<string>> = {}
+    const pathPublishersAllTime: Record<string, Set<string>> = Object.create(
+      null
+    )
     for (const [src, paths] of Object.entries(bySource)) {
       for (const p of paths) {
         const set =
@@ -1523,6 +1540,19 @@ export default class DeltaCache {
   // getCachedDeltasForContexts within the same synchronous task, before
   // ingestion can add or expire contexts.
   getMatchingContexts(contextFilter: ContextMatcher): CachedContexts {
+    if (contextFilter.literalContext !== undefined) {
+      const context = contextFilter.literalContext
+      const dot = context.indexOf('.')
+      if (dot === -1) return []
+      const type = context.slice(0, dot)
+      const id = context.slice(dot + 1)
+      if (
+        !Object.hasOwn(this.cache, type) ||
+        !Object.hasOwn(this.cache[type], id)
+      )
+        return []
+      return [this.cache[type][id]]
+    }
     const contextNodes: StringKeyed[] = []
     for (const type in this.cache) {
       const contextsOfType: StringKeyed = this.cache[type]
@@ -1691,11 +1721,13 @@ function getLeafObject(
     // A __proto__ / constructor / prototype segment resolves to a live
     // prototype object that already exists, so the walk would step onto
     // Object.prototype and the next segment would be written there. Reject
-    // rather than pollute the shared prototype.
+    // rather than pollute the shared prototype. Any other inherited key
+    // (toString, hasOwnProperty) is walked as an own key that is not there
+    // yet, never into the builtin it would inherit.
     if (FORBIDDEN_PATH_KEYS.has(p)) {
       return null
     }
-    if (isUndefined(current[p])) {
+    if (!Object.hasOwn(current, p) || isUndefined(current[p])) {
       if (createIfMissing) {
         current[p] = {}
       } else {

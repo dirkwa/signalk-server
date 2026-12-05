@@ -15,6 +15,11 @@ import {
 } from '@signalk/server-api'
 import { buildKey } from './notificationManager'
 
+export const DEFAULT_ALARM_METHOD: readonly ALARM_METHOD[] = [
+  ALARM_METHOD.visual,
+  ALARM_METHOD.sound
+]
+
 export class Alarm {
   private external = false // true when alarm was created from delta
   status: AlarmStatus = {
@@ -34,7 +39,7 @@ export class Alarm {
   private path: Path = '' as Path
   public value: Notification = {
     state: ALARM_STATE.normal,
-    method: [ALARM_METHOD.visual, ALARM_METHOD.sound],
+    method: [...DEFAULT_ALARM_METHOD],
     message: '',
     status: this.status
   }
@@ -58,11 +63,23 @@ export class Alarm {
       this.path = this.update.values[0].path
       // ensure value is not empty
       if (this.update.values[0].value) {
-        this.value = this.update.values[0].value as Notification
+        const value = this.update.values[0].value as Notification
+        // Same as a managed update: an empty or null location removes it.
+        // Copied, so the incoming delta itself is left as sent.
+        if (
+          value.location === null ||
+          (typeof value.location === 'string' && !value.location.trim())
+        ) {
+          const { location: _removed, ...withoutLocation } = value
+          this.value = withoutLocation
+        } else {
+          this.value = value
+        }
       } else {
         this.value.message = ''
         this.value.method = []
         this.value.state = ALARM_STATE.normal
+        delete this.value.location
       }
     }
   }
