@@ -47,8 +47,13 @@ import {
 } from '../BackpressureManager'
 import { getExternalPort } from '../ports'
 import { ClientAddressObserver } from '../exposureWarning'
+import {
+  isUnsubscribeAll,
+  UnknownSubscriptionIdError
+} from '../unsubscribe-message'
 import { resolvePathDisplayUnits, PathUnitsMetadata } from '../unitpreferences'
 import { Delta, hasMeta, hasValues } from '@signalk/server-api'
+import { userAgentOf } from '../userAgent'
 
 const debug = createDebug('signalk-server:interfaces:ws')
 const debugConnection = createDebug('signalk-server:interfaces:ws:connections')
@@ -74,6 +79,7 @@ function decrementIpCount(
 
 interface SignalKSparkRequest {
   skPrincipal?: SkPrincipal
+  skIsAuthenticated?: boolean
   token?: string
   source?: string
   cookies?: Record<string, string>
@@ -106,6 +112,7 @@ interface Spark {
   sourcePolicy: SourcePolicy
   sentMetaData: Record<string, boolean>
   backpressureManager?: BackpressureManager
+  skConnectedAt?: string
   skPendingAccessRequest?: boolean
   logUnsubscribe?: () => void
   onDisconnects: Array<() => void>
@@ -122,7 +129,7 @@ interface Spark {
 interface WsMessage {
   updates?: Delta['updates']
   subscribe?: Array<{ path: string }> | string
-  unsubscribe?: Array<{ path: string }>
+  unsubscribe?: Array<{ path: string }> | string[]
   accessRequest?: unknown
   login?: { username: string; password: string }
   put?: { path: string; value: unknown; source?: string }
@@ -263,13 +270,14 @@ interface WsApp {
   getHello: () => Record<string, unknown>
 }
 
-interface WsApi {
+export interface WsApi {
   mdns: {
     name: string
     type: string
     port: number
   }
   numClients: () => number
+  getClients: () => WebSocketClient[]
   canHandlePut: (path: string, source: string | undefined) => boolean
   handlePut: (
     requestId: string,
@@ -282,7 +290,26 @@ interface WsApi {
   stop: () => void
 }
 
+export interface WebSocketClient {
+  id: string
+  ip: string
+  userAgent?: string
+  principal?: string
+  connectedAt?: string
+  // Whether the client subscribed to server events (serverevents=all).
+  serverEvents: boolean
+}
+
 const DEFAULT_MAX_WS_CONNECTIONS_PER_IP = 30
+
+// With read-only access allowed, tokensecurity gives a client without a
+// token a principal too, but marks it unauthenticated: it names no user or
+// device. Other security strategies may leave the flag unset.
+function namedPrincipal(spark: Spark): string | undefined {
+  return spark.request.skIsAuthenticated === false
+    ? undefined
+    : spark.request.skPrincipal?.identifier
+}
 
 // RFC 6455 Going Away; older clients reject the newer 1012 Service Restart
 const WS_CLOSE_GOING_AWAY = 1001
@@ -369,6 +396,25 @@ function wsInterface(app: WsApp): WsApi {
         })
       )
       return count
+    },
+
+    getClients: function () {
+      const clients: WebSocketClient[] = []
+      for (const primus of primuses) {
+        primus.forEach((primusSpark: unknown) => {
+          const spark = primusSpark as Spark
+          clients.push({
+            id: spark.id,
+            ip: spark.request._resolvedIp,
+            userAgent: userAgentOf(spark.request.headers),
+            principal: namedPrincipal(spark),
+            connectedAt: spark.skConnectedAt,
+            serverEvents: spark.hasServerEvents === true
+          })
+          return true
+        })
+      }
+      return clients
     },
 
     canHandlePut: function (path: string, source: string | undefined) {
@@ -537,15 +583,17 @@ function wsInterface(app: WsApp): WsApi {
           const sparkIp = spark.request._resolvedIp
           incrementIpCount(ipConnectionCounts, sparkIp)
           app.noteClientAddress(sparkIp)
+          spark.skConnectedAt = new Date().toISOString()
 
           let principalId: string | undefined
           if (spark.request.skPrincipal) {
             principalId = spark.request.skPrincipal.identifier
           }
 
-          debugConnection(
-            `${spark.id} connected ${JSON.stringify(spark.query)} ${spark.request._resolvedIp}:${principalId} (ip connections: ${ipConnectionCounts.get(spark.request._resolvedIp) ?? '?'})`
-          )
+          debugConnection.enabled &&
+            debugConnection(
+              `${spark.id} connected ${JSON.stringify(spark.query)} ${spark.request._resolvedIp}:${principalId} (ip connections: ${ipConnectionCounts.get(spark.request._resolvedIp) ?? '?'}) user-agent: ${JSON.stringify(userAgentOf(spark.request.headers))}`
+            )
 
           spark.sendMetaDeltas = spark.query.sendMeta === 'all'
           // An editor needs to tell a path-specific display unit override
@@ -1316,6 +1364,7 @@ function processUnsubscribe(
     if (
       Array.isArray(msg.unsubscribe) &&
       msg.unsubscribe.length > 0 &&
+      typeof msg.unsubscribe[0] === 'object' &&
       msg.unsubscribe[0].path === 'log'
     ) {
       if (spark.logUnsubscribe) {
@@ -1324,12 +1373,21 @@ function processUnsubscribe(
       }
     } else {
       app.subscriptionmanager.unsubscribe(msg, unsubscribes)
-      const deltaEvent =
-        spark.sourcePolicy === 'all' ? 'unfilteredDelta' : 'delta'
-      app.signalk.removeListener(deltaEvent, onChange)
-      spark.sentMetaData = {}
+      // Ending single subscriptions leaves the ?subscribe= stream running
+      if (isUnsubscribeAll(msg)) {
+        const deltaEvent =
+          spark.sourcePolicy === 'all' ? 'unfilteredDelta' : 'delta'
+        app.signalk.removeListener(deltaEvent, onChange)
+        spark.sentMetaData = {}
+      }
     }
   } catch (e) {
+    // An id the client no longer holds is its mistake to hear about, not a
+    // reason to drop the connection and its other subscriptions.
+    if (e instanceof UnknownSubscriptionIdError) {
+      spark.write(e.message)
+      return
+    }
     console.log(e)
     spark.write((e as Error).message)
     spark.end()

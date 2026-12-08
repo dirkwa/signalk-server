@@ -39,11 +39,7 @@ import {
   sendWasmHttpResponse,
   setupPluginSpecificRoutes
 } from '../src/wasm/loader/plugin-routes'
-import type {
-  PluginRoutePermission,
-  SecurityStrategy,
-  WithSecurityStrategy
-} from '../src/security'
+import type { PluginRoutePermission, SecurityStrategy } from '../src/security'
 import { tcpSocketManager } from '../src/wasm/bindings/socket-manager'
 import { stopWasmPlugin } from '../src/wasm/loader/plugin-lifecycle'
 import { wasmPlugins } from '../src/wasm/loader/plugin-registry'
@@ -336,6 +332,24 @@ describe('WASM Plugins', function () {
       expect(wasmPlugin!.name).to.be.a('string')
       expect(wasmPlugin!.version).to.equal('0.1.0')
       expect(wasmPlugin!.description).to.include('Hello World')
+    })
+
+    it('serves the files in its public directory without listing a webapp', async function () {
+      const port = server!.app.config.settings.port
+
+      const icon = await fetch(
+        `http://0.0.0.0:${port}/@signalk/example-hello-assemblyscript/icon.svg`
+      )
+      expect(icon.status).to.equal(200)
+      expect(icon.headers.get('content-type')).to.match(/^image\/svg\+xml/)
+      expect(await icon.text()).to.include('<svg')
+
+      const webapps: Array<{ name: string }> = await (
+        await fetch(`http://0.0.0.0:${port}/skServer/webapps`)
+      ).json()
+      expect(webapps.map((w) => w.name)).to.not.include(
+        '@signalk/example-hello-assemblyscript'
+      )
     })
 
     it('WASM plugin can be enabled and started', async function () {
@@ -1713,6 +1727,26 @@ describe('WASM buffer ABI', () => {
     expect(plugin.liveAllocations()).to.equal(0)
   })
 
+  it('rejects a negative length that asks for no more space, without a second call', () => {
+    const plugin = fakeBufferAbiPlugin(() => '')
+    let calls = 0
+    const failing: BufferAbiFunction = () => {
+      calls++
+      return -1
+    }
+    expect(() =>
+      callBufferAbi(
+        plugin.exports,
+        'handle',
+        failing,
+        RESPONSE_BUFFER_BYTES,
+        '{}'
+      )
+    ).to.throw(/handle returned -1, which does not ask for more than/)
+    expect(calls).to.equal(1)
+    expect(plugin.liveAllocations()).to.equal(0)
+  })
+
   it('rejects an export that still does not fit after growing', () => {
     let size = RESPONSE_BUFFER_BYTES
     const plugin = fakeBufferAbiPlugin(() => {
@@ -1749,11 +1783,8 @@ describe('WASM buffer ABI', () => {
       router: express.Router(),
       instance: { instance: { exports: fake.exports } }
     } as unknown as WasmPlugin
-    // Security disabled: the dummy strategy records no access levels
-    setupPluginSpecificRoutes(
-      { securityStrategy: {} } as WithSecurityStrategy,
-      plugin
-    )
+    // security is off here, so there are no access levels to record
+    setupPluginSpecificRoutes({ securityStrategy: {} } as never, plugin)
     expect(plugin.endpointRouter).to.not.equal(undefined)
 
     const app = express()
