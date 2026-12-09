@@ -6,7 +6,8 @@
  * 2. Are discovered and loaded by the server
  * 3. Appear in the plugins API endpoint
  * 4. Can be enabled and started
- * 5. Get their persistent VFS as WASI preopen when enabled at boot
+ * 5. Stream Server-Sent Events pushed by the plugin
+ * 6. Get their persistent VFS as WASI preopen when enabled at boot
  *
  * Note: These tests require the example plugin to be pre-built.
  * Run from repo root: npm run build:all (which includes WASM examples)
@@ -25,18 +26,8 @@ import {
   getWriteToken,
   getAdminToken
 } from './servertestutilities'
-import type { PluginRoutePermission, SecurityStrategy } from '../src/security'
-import {
-  getWasmPlugin,
-  handleWasmPluginCrash,
-  reloadWasmPlugin,
-  unloadWasmPlugin
-} from '../dist/wasm/loader'
-import { socketManager } from '../dist/wasm/bindings/socket-manager'
-import { createEnvImports } from '../src/wasm/bindings/env-imports'
 import { registerActionHandler } from '../src/put'
-import express from 'express'
-import net, { AddressInfo } from 'net'
+import express, { Response as ExpressResponse } from 'express'
 import {
   BufferAbiExports,
   BufferAbiFunction,
@@ -45,12 +36,25 @@ import {
   METADATA_BUFFER_BYTES,
   RESPONSE_BUFFER_BYTES
 } from '../src/wasm/utils/buffer-abi'
-import { setupPluginSpecificRoutes } from '../src/wasm/loader/plugin-routes'
-import { WasmPlugin } from '../src/wasm/loader/types'
-import { WasmCapabilities, WasmPluginInstance } from '../src/wasm/types'
-import { wasmPlugins } from '../src/wasm/loader/plugin-registry'
-import { stopWasmPlugin } from '../src/wasm/loader/plugin-lifecycle'
+import {
+  sendWasmHttpResponse,
+  setupPluginSpecificRoutes
+} from '../src/wasm/loader/plugin-routes'
+import type { PluginRoutePermission, SecurityStrategy } from '../src/security'
 import { tcpSocketManager } from '../src/wasm/bindings/socket-manager'
+import { stopWasmPlugin } from '../src/wasm/loader/plugin-lifecycle'
+import { wasmPlugins } from '../src/wasm/loader/plugin-registry'
+import { WasmCapabilities, WasmPluginInstance } from '../src/wasm/types'
+import { WasmPlugin } from '../src/wasm/loader/types'
+import net, { AddressInfo } from 'net'
+import { createEnvImports } from '../src/wasm/bindings/env-imports'
+import {
+  getWasmPlugin,
+  handleWasmPluginCrash,
+  reloadWasmPlugin,
+  unloadWasmPlugin
+} from '../dist/wasm/loader'
+import { socketManager } from '../dist/wasm/bindings/socket-manager'
 
 interface PluginInfo {
   id: string
@@ -74,8 +78,8 @@ interface ServerInstance {
         port: number
       }
     }
-    signalk: EventEmitter
     pluginsMap: Record<string, { instance: { vfsRoot: string } | null }>
+    signalk: EventEmitter
   }
 }
 
@@ -122,6 +126,10 @@ const examplePluginDir = path.join(
 
 const wasmPath = path.join(examplePluginDir, 'plugin.wasm')
 
+// Must match ICON_PNG_BASE64 in the example plugin
+const exampleIconPngBase64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+
 const examplePluginId = '_signalk_example-hello-assemblyscript'
 
 /**
@@ -161,6 +169,46 @@ function unlinkExamplePlugin(): void {
   const pluginDest = examplePluginLinkPath()
   if (fs.existsSync(pluginDest)) {
     fs.rmSync(pluginDest, { recursive: true, force: true })
+  }
+}
+
+const SUBSCRIBER_POLL_ATTEMPTS = 40
+const SUBSCRIBER_POLL_INTERVAL_MS = 50
+
+interface SseClient {
+  response: Response
+  // Resolves with everything received once `text` has arrived, or with
+  // null if the stream ends first
+  waitFor: (text: string) => Promise<string | null>
+  abort: () => void
+}
+
+/**
+ * Open an event stream with fetch rather than EventSource, so tests can
+ * observe the raw framing and whether the server ended the stream.
+ */
+async function openSseClient(url: string): Promise<SseClient> {
+  const controller = new AbortController()
+  const response = await fetch(url, {
+    headers: { Accept: 'text/event-stream' },
+    signal: controller.signal
+  })
+  const reader = response.body!.getReader()
+  const decoder = new TextDecoder()
+  let received = ''
+  return {
+    response,
+    waitFor: async (text: string) => {
+      while (!received.includes(text)) {
+        const { done, value } = await reader.read()
+        if (done) {
+          return null
+        }
+        received += decoder.decode(value, { stream: true })
+      }
+      return received
+    },
+    abort: () => controller.abort()
   }
 }
 
@@ -379,6 +427,89 @@ describe('WASM Plugins', function () {
       )
       expect(instance?.vfsRoot).to.equal(vfsRoot)
       expect(fs.existsSync(vfsRoot), 'VFS root should exist').to.equal(true)
+    })
+
+    it('WASM endpoint returns a base64-encoded body as binary', async function () {
+      const port = server!.app.config.settings.port
+      const pluginId = '_signalk_example-hello-assemblyscript'
+
+      const response = await fetch(
+        `http://0.0.0.0:${port}/plugins/${pluginId}/api/icon.png`
+      )
+      expect(response.status).to.equal(200)
+      expect(response.headers.get('content-type')).to.equal('image/png')
+      const body = Buffer.from(await response.arrayBuffer())
+      expect(body.equals(Buffer.from(exampleIconPngBase64, 'base64'))).to.equal(
+        true
+      )
+    })
+  })
+
+  describe('HTTP response envelope', () => {
+    /**
+     * Minimal Express Response stub that records which writer methods
+     * were called, to prove an invalid envelope writes nothing.
+     */
+    function recordingResponse(): {
+      res: ExpressResponse
+      calls: string[]
+    } {
+      const calls: string[] = []
+      const record = (name: string) => () => {
+        calls.push(name)
+        return res
+      }
+      const res = {
+        status: record('status'),
+        setHeader: record('setHeader'),
+        getHeader: () => undefined,
+        send: record('send')
+      } as unknown as ExpressResponse
+      return { res, calls }
+    }
+
+    it('rejects an unknown bodyEncoding before writing the response', function () {
+      const { res, calls } = recordingResponse()
+      expect(() =>
+        sendWasmHttpResponse(res, {
+          statusCode: 200,
+          headers: { 'Content-Type': 'image/png' },
+          bodyEncoding: 'hex',
+          body: '89504e47'
+        })
+      ).to.throw(/Unsupported bodyEncoding "hex"/)
+      expect(calls).to.deep.equal([])
+    })
+
+    it('rejects a non-string body with base64 encoding', function () {
+      const { res, calls } = recordingResponse()
+      expect(() =>
+        sendWasmHttpResponse(res, { bodyEncoding: 'base64', body: [1, 2] })
+      ).to.throw(/requires a string body/)
+      expect(calls).to.deep.equal([])
+    })
+
+    it('rejects a malformed base64 body', function () {
+      const { res, calls } = recordingResponse()
+      expect(() =>
+        sendWasmHttpResponse(res, {
+          bodyEncoding: 'base64',
+          body: 'not*base64'
+        })
+      ).to.throw(/not valid base64/)
+      expect(calls).to.deep.equal([])
+    })
+
+    it('sends an empty base64 body as an empty buffer', function () {
+      const { res, calls } = recordingResponse()
+      let sent: unknown
+      res.send = ((value: unknown) => {
+        sent = value
+        return res
+      }) as ExpressResponse['send']
+      sendWasmHttpResponse(res, { bodyEncoding: 'base64', body: '' })
+      expect(calls).to.deep.equal(['status'])
+      expect(Buffer.isBuffer(sent) && sent.length === 0).to.equal(true)
     })
   })
 
@@ -1437,6 +1568,114 @@ export function plugin_stop(): i32 {
         p.includes(providerPackageName)
       )
       expect(afterRestart).to.include(providerPackageName)
+    })
+  })
+
+  describe('SSE channels', () => {
+    let server: ServerInstance | null = null
+    let url: string
+
+    before(async function () {
+      linkExamplePlugin()
+      const port = await freeport()
+      url = `http://0.0.0.0:${port}`
+      server = await startServerP(port, false, {
+        settings: {
+          interfaces: {
+            plugins: true,
+            wasm: true
+          }
+        }
+      })
+      await setPluginEnabled(true)
+    })
+
+    after(async function () {
+      if (server) {
+        await server.stop()
+      }
+      unlinkExamplePlugin()
+    })
+
+    async function setPluginEnabled(enabled: boolean): Promise<void> {
+      const response = await fetch(
+        `${url}/skServer/plugins/${examplePluginId}/config`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled, configuration: {} })
+        }
+      )
+      expect(response.status).to.equal(200)
+    }
+
+    async function broadcast(): Promise<number> {
+      const response = await fetch(
+        `${url}/plugins/${examplePluginId}/api/broadcast`,
+        { method: 'POST' }
+      )
+      expect(response.status).to.equal(200)
+      const body = await response.json()
+      return body.sent
+    }
+
+    /**
+     * Poll until the channel has the expected number of clients, since
+     * connects and disconnects reach the server asynchronously.
+     */
+    async function waitForSubscriberCount(expected: number): Promise<void> {
+      for (let i = 0; i < SUBSCRIBER_POLL_ATTEMPTS; i++) {
+        if ((await broadcast()) === expected) {
+          return
+        }
+        await new Promise((r) => setTimeout(r, SUBSCRIBER_POLL_INTERVAL_MS))
+      }
+      expect.fail(`channel never reached ${expected} subscribers`)
+    }
+
+    const eventsUrl = () => `${url}/plugins/${examplePluginId}/api/events`
+
+    it('streams events pushed by the plugin to a subscribed client', async function () {
+      const client = await openSseClient(eventsUrl())
+      try {
+        expect(client.response.status).to.equal(200)
+        expect(client.response.headers.get('content-type')).to.match(
+          /^text\/event-stream/
+        )
+        expect(await client.waitFor('\n\n')).to.equal(
+          'event: welcome\ndata: Hello AssemblyScript Plugin\n\n'
+        )
+
+        expect(await broadcast()).to.equal(1)
+        const received = await client.waitFor('broadcast #')
+        expect(received).to.include(
+          'event: greeting\ndata: Hello from AssemblyScript!\ndata: broadcast #'
+        )
+      } finally {
+        client.abort()
+      }
+    })
+
+    it('removes a client from the channel when it disconnects', async function () {
+      const client = await openSseClient(eventsUrl())
+      await client.waitFor('welcome')
+      await waitForSubscriberCount(1)
+
+      client.abort()
+      await waitForSubscriberCount(0)
+    })
+
+    it('ends open streams when the plugin stops', async function () {
+      const client = await openSseClient(eventsUrl())
+      await client.waitFor('welcome')
+
+      await setPluginEnabled(false)
+
+      expect(await client.waitFor('never sent')).to.equal(null)
+
+      // A disabled plugin's endpoints are not served at all
+      const refused = await fetch(eventsUrl())
+      expect(refused.status).to.equal(404)
     })
   })
 })

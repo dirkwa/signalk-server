@@ -20,6 +20,7 @@ import { updateRadarProviderInstance } from '../bindings/radar-provider'
 import { socketManager, tcpSocketManager } from '../bindings/socket-manager'
 import { runStopHandlers } from '../bindings/stop-handlers'
 import { cleanupWasmPutHandlers } from '../bindings/env-imports'
+import { closeSseStreamsForPlugin } from '../bindings/sse'
 import {
   closeAllBleForPlugin,
   setBleEventSink,
@@ -251,6 +252,10 @@ async function startWasmPluginInternal(
 
     debug(`Successfully started WASM plugin: ${pluginId}`)
   } catch (error) {
+    // A failed start is never followed by a stop, so release what start()
+    // got as far as registering or opening
+    unregisterFromServer(plugin)
+    closeSockets(plugin)
     closeAllBleForPlugin(pluginId)
     // A failed start is never followed by a stop, so release what start()
     // got as far as registering or opening
@@ -338,6 +343,8 @@ export async function stopWasmPlugin(pluginId: string): Promise<void> {
     plugin.errorMessage = errorMsg
     throw error
   } finally {
+    // A trap in the plugin's stop() must not leave clients on a dead channel
+    closeSseStreamsForPlugin(pluginId)
     closeAllBleForPlugin(pluginId)
   }
 }
