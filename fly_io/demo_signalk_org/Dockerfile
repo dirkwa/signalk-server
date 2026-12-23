@@ -15,10 +15,8 @@ COPY --chown=node:node assets/ /home/node/.signalk/
 # before newer plugin releases came out.
 ARG DEMO_BUILD
 # --install-links copies the local demo packages instead of linking them,
-# so their own dependencies (magvar) are installed with them. npm 12 refuses
-# tarball URLs; --allow-remote=root admits only those config/package.json
-# names itself, the unreleased plugin fixes, and none further down the tree.
-RUN cd /home/node/.signalk && npm install --omit=dev --install-links --allow-remote=root --no-audit --no-fund
+# so their own dependencies (magvar) are installed with them
+RUN cd /home/node/.signalk && npm install --omit=dev --install-links --no-audit --no-fund
 # With no admin in security.json, anyone could otherwise make themselves admin.
 # Server releases before 2.25.0 ignore the variable, so the build refuses them.
 RUN grep -qs DISABLE_SECURITY_ACTIVATION /home/node/signalk/node_modules/signalk-server/dist/serverroutes.js \
