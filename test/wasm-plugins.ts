@@ -26,6 +26,7 @@ import {
   getWriteToken,
   getAdminToken
 } from './servertestutilities'
+import { registerActionHandler } from '../src/put'
 import express, { Response as ExpressResponse } from 'express'
 import {
   BufferAbiExports,
@@ -870,29 +871,37 @@ export function plugin_stop(): i32 {
       return (await setEnabled(true)).status
     }
 
-    async function expectBuildTwoRunning(): Promise<void> {
-      const two = await getBuildEndpoint('two')
-      expect(two.status).to.equal(200)
-      expect(await two.text()).to.equal('two')
+    /**
+     * The failed enable leaves the plugin stopped with build two's instance,
+     * whose endpoints stay closed until a start succeeds
+     */
+    async function expectBuildTwoKept(
+      two: WasmPluginInstance | undefined
+    ): Promise<void> {
+      expect(getWasmPlugin(packageName)!.instance).to.equal(two)
+      expect(getWasmPlugin(packageName)!.status).to.not.equal('running')
+      expect((await getBuildEndpoint('two')).status).to.equal(404)
     }
 
-    it('keeps the running binary when the rebuilt one cannot describe itself', async function () {
+    it('keeps the loaded binary when the rebuilt one cannot describe itself', async function () {
       expect(await reload('two')).to.equal(200)
       expect(await waitForStatus('build two')).to.equal('build two')
+      const two = getWasmPlugin(packageName)!.instance
 
       expect(await reload('three', '{not json')).to.equal(500)
 
-      await expectBuildTwoRunning()
+      await expectBuildTwoKept(two)
       expect((await getBuildEndpoint('three')).status).to.equal(404)
     })
 
-    it('keeps the running binary when the rebuilt one declares malformed endpoints', async function () {
+    it('keeps the loaded binary when the rebuilt one declares malformed endpoints', async function () {
       expect(await reload('two')).to.equal(200)
       expect(await waitForStatus('build two')).to.equal('build two')
+      const two = getWasmPlugin(packageName)!.instance
 
       expect(await reload('four', undefined, '[{not json')).to.equal(500)
 
-      await expectBuildTwoRunning()
+      await expectBuildTwoKept(two)
       expect((await getBuildEndpoint('four')).status).to.equal(404)
     })
 
@@ -973,6 +982,114 @@ export function plugin_stop(): i32 {
 
       expect(plugin.status).to.equal('stopped')
       expect(plugin.statusMessage).to.equal('Unloaded')
+    })
+  })
+
+  describe('Plugin whose start fails', () => {
+    const packageName = 'wasm-start-failure-probe'
+    const ascPath = path.join(__dirname, '..', 'node_modules', '.bin', 'asc')
+    let server: ServerInstance | null = null
+    let url: string
+
+    function probeDir(): string {
+      return path.join(testConfigDirectory(), 'node_modules', packageName)
+    }
+
+    /** Compile the probe, its start() returning `startResult` */
+    function buildProbe(startResult: number): void {
+      fs.writeFileSync(
+        path.join(probeDir(), 'assembly', 'index.ts'),
+        `
+export function plugin_name(): string {
+  return 'Start failure probe'
+}
+
+export function plugin_schema(): string {
+  return '{"type":"object","properties":{}}'
+}
+
+export function plugin_start(configPtr: usize, configLen: usize): i32 {
+  return ${startResult}
+}
+
+export function plugin_stop(): i32 {
+  return 0
+}
+
+export function http_endpoints(): string {
+  return '[{"method":"GET","path":"/api/ping","handler":"handle_ping"}]'
+}
+
+export function handle_ping(requestPtr: usize, requestLen: usize): string {
+  return '{"statusCode":200,"body":"pong"}'
+}
+`
+      )
+      execSync(
+        `"${ascPath}" assembly/index.ts --outFile plugin.wasm --runtime incremental --exportRuntime`,
+        { cwd: probeDir(), stdio: 'inherit' }
+      )
+    }
+
+    function setEnabled(enabled: boolean): Promise<Response> {
+      return fetch(`${url}/skServer/plugins/${packageName}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled, configuration: {} })
+      })
+    }
+
+    before(async function () {
+      const dir = probeDir()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.mkdirSync(path.join(dir, 'assembly'), { recursive: true })
+      fs.writeFileSync(
+        path.join(dir, 'package.json'),
+        JSON.stringify({
+          name: packageName,
+          version: '0.0.1',
+          keywords: ['signalk-wasm-plugin'],
+          wasmManifest: 'plugin.wasm'
+        })
+      )
+      buildProbe(1)
+
+      const port = await freeport()
+      url = `http://0.0.0.0:${port}`
+      server = await startServerP(port, false, wasmServerConfig)
+    })
+
+    after(async function () {
+      if (server) {
+        await server.stop()
+      }
+      fs.rmSync(probeDir(), { recursive: true, force: true })
+      fs.rmSync(
+        path.join(
+          testConfigDirectory(),
+          'plugin-config-data',
+          `${packageName}.json`
+        ),
+        { force: true }
+      )
+    })
+
+    it('does not serve its endpoints', async function () {
+      expect((await setEnabled(true)).status).to.equal(500)
+      expect(getWasmPlugin(packageName)!.status).to.equal('error')
+
+      const response = await fetch(`${url}/plugins/${packageName}/api/ping`)
+      expect(response.status).to.equal(404)
+    })
+
+    it('serves them once a start succeeds', async function () {
+      buildProbe(0)
+      expect((await setEnabled(false)).status).to.equal(200)
+      expect((await setEnabled(true)).status).to.equal(200)
+
+      const response = await fetch(`${url}/plugins/${packageName}/api/ping`)
+      expect(response.status).to.equal(200)
+      expect(await response.text()).to.equal('pong')
     })
   })
 
@@ -1386,6 +1503,73 @@ export function plugin_stop(): i32 {
       await stopWasmPlugin(pluginId)
 
       expect(registered.size).to.equal(0)
+    })
+
+    describe('supportsPut on stop', () => {
+      const sharedPath = 'electrical.switches.shared.state'
+      let sent: unknown[]
+
+      /** Registers the plugin's PUT handler for sharedPath with the real
+       * action handler registry, recording the deltas it sends */
+      function registerWasmHandler(): void {
+        addStoppablePlugin()
+        sent = []
+        const app = {
+          registerActionHandler,
+          handleMessage: (_id: string, delta: unknown) => sent.push(delta)
+        }
+        const memory = new WebAssembly.Memory({ initial: 1 })
+        const context = Buffer.from('vessels.self')
+        const putPath = Buffer.from(sharedPath)
+        new Uint8Array(memory.buffer).set(context, 0)
+        new Uint8Array(memory.buffer).set(putPath, context.length)
+        const imports = createEnvImports({
+          pluginId,
+          packageName,
+          capabilities: { ...noCapabilities, putHandlers: true },
+          app,
+          memoryRef: { current: memory },
+          rawExports: { current: null },
+          asLoaderInstance: { current: null }
+        })
+        expect(
+          imports.sk_register_put_handler(
+            0,
+            context.length,
+            context.length,
+            putPath.length
+          )
+        ).to.equal(1)
+        sent.length = 0
+      }
+
+      const withdrawal = {
+        updates: [
+          { meta: [{ path: sharedPath, value: { supportsPut: false } }] }
+        ]
+      }
+
+      it('withdraws it when no other handler serves the path', async function () {
+        registerWasmHandler()
+        await stopWasmPlugin(pluginId)
+        expect(sent).to.deep.equal([withdrawal])
+      })
+
+      it('keeps it while another handler serves the path', async function () {
+        const deregisterOther = registerActionHandler(
+          'vessels.self',
+          sharedPath,
+          'other-plugin',
+          () => ({ state: 'COMPLETED', statusCode: 200 })
+        )
+        try {
+          registerWasmHandler()
+          await stopWasmPlugin(pluginId)
+          expect(sent).to.deep.equal([])
+        } finally {
+          deregisterOther()
+        }
+      })
     })
   })
 

@@ -25,7 +25,8 @@ import { sendSseEvent } from './sse'
 import { createBleBindings } from './ble'
 import * as fs from 'fs'
 import * as path from 'path'
-import { atomicWriteFileSync } from '../../atomicWrite'
+import { atomicWriteOwnerOnlyFileSync } from '../../atomicWrite'
+import { hasActionHandler } from '../../put'
 import { callBufferAbi, METADATA_BUFFER_BYTES } from '../utils/buffer-abi'
 
 const debug = Debug('signalk:wasm:bindings')
@@ -428,7 +429,10 @@ export function createEnvImports(
         // Update configuration while preserving other fields
         existingConfig.configuration = configuration
 
-        atomicWriteFileSync(configFile, JSON.stringify(existingConfig, null, 2))
+        atomicWriteOwnerOnlyFileSync(
+          configFile,
+          JSON.stringify(existingConfig, null, 2)
+        )
         debug(`[${pluginId}] Config saved to ${configFile}`)
 
         return 0
@@ -576,10 +580,13 @@ export function createEnvImports(
             }
             deregistrations.add(() => {
               deregister()
-              // Clients offer PUT controls from this meta, so withdraw it too
-              app.handleMessage?.(packageName, {
-                updates: [{ meta: [{ path, value: { supportsPut: false } }] }]
-              })
+              // Clients offer PUT controls from this meta, so withdraw it
+              // too, unless another handler still serves the path
+              if (!hasActionHandler(path)) {
+                app.handleMessage?.(packageName, {
+                  updates: [{ meta: [{ path, value: { supportsPut: false } }] }]
+                })
+              }
             })
           }
           debug(
