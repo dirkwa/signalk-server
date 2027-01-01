@@ -68,6 +68,7 @@ import { CourseApi } from '../api/course'
 import { ResourcesApi } from '../api/resources'
 import { SERVERROUTESPREFIX } from '../constants'
 import { createDebug } from '../debug'
+import { rejectCrossSiteWebSocket } from '../crossSite'
 import {
   PLUGIN_CONFIG_DATA_DIR,
   pluginConfigPath,
@@ -99,7 +100,7 @@ import { HistoryApiHttpRegistry } from '../api/history'
 import { TrackProvider } from '@signalk/server-api/tracks'
 import { TrackApiHttpRegistry } from '../api/tracks'
 import { derivePluginId } from '../pluginid'
-import { atomicWriteFileSync } from '../atomicWrite'
+import { atomicWriteOwnerOnlyFileSync } from '../atomicWrite'
 import { writeBaseDeltasFile, ConfigApp } from '../config/config'
 import DeltaEditor from '../deltaeditor'
 import {
@@ -267,6 +268,9 @@ module.exports = (theApp: any) => {
           } catch {
             // socket already gone
           }
+          return
+        }
+        if (rejectCrossSiteWebSocket(theApp, request, socket)) {
           return
         }
         try {
@@ -522,7 +526,7 @@ module.exports = (theApp: any) => {
     callback: (err: NodeJS.ErrnoException | null) => void
   ) {
     try {
-      atomicWriteFileSync(
+      atomicWriteOwnerOnlyFileSync(
         pathForPluginId(pluginId),
         JSON.stringify(data, null, 2)
       )
@@ -1264,25 +1268,39 @@ module.exports = (theApp: any) => {
     }
     appCopy.getDataDirPath = () => dirForPluginId(plugin.id)
 
-    appCopy.registerPutHandler = (context, aPath, callback, source) => {
+    const sendSupportsPut = (aPath: string, supportsPut: boolean) => {
       appCopy.handleMessage(plugin.id, {
         updates: [
           {
             meta: [
               {
                 path: aPath as Path,
-                value: {
-                  supportsPut: true
-                }
+                value: { supportsPut }
               }
             ]
           }
         ]
       })
+    }
 
-      onStopHandlers[plugin.id].push(
-        app.registerActionHandler(context, aPath, source || plugin.id, callback)
+    appCopy.registerPutHandler = (context, aPath, callback, source) => {
+      sendSupportsPut(aPath, true)
+
+      const deregister = app.registerActionHandler(
+        context,
+        aPath,
+        source || plugin.id,
+        callback
       )
+      onStopHandlers[plugin.id].push(() => {
+        deregister()
+        // Clients offer PUT controls from this meta. The server keeps
+        // metadata per path for every context, so it stays while any
+        // handler still serves the path.
+        if (!put.hasActionHandler(aPath)) {
+          sendSupportsPut(aPath, false)
+        }
+      })
     }
     appCopy.registerActionHandler = appCopy.registerPutHandler
 

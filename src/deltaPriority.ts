@@ -275,7 +275,7 @@ export const getToPreferredDelta = (
   const overrides = config.overrides ?? {}
   const groups = config.groups ?? []
   const fallbackMs = config.fallbackMs ?? DEFAULT_FALLBACK_MS
-  const unknownSourceTimeout = config.unknownSourceTimeout ?? 10000
+  const unknownSourceTimeout = config.unknownSourceTimeout ?? fallbackMs
   const canonicalise = config.canonicalise ?? identityCanonicaliser
   const excludeIdentities = config.excludeIdentities
   const hasExcludes = !!excludeIdentities && excludeIdentities.size > 0
@@ -365,6 +365,13 @@ export const getToPreferredDelta = (
   }
 
   const contextPathTimestamps = new Map<Context, PathLatestTimestamps>()
+
+  // When a ranked source last delivered a reading on a path, whether or
+  // not that reading won. An unranked source waits for every ranked one to
+  // fall silent, so a live backup that is still inside its own fallback
+  // window keeps it out. Ranking applies to the self context only, so the
+  // path alone is a sufficient key.
+  const rankedLastSeen = new Map<Path, number>()
 
   const setLatest = (
     context: Context,
@@ -490,6 +497,20 @@ export const getToPreferredDelta = (
 
     const latestKnown = isKnownSource(pathPrecedences, latest.sourceRef)
     const incomingKnown = isKnownSource(pathPrecedences, sourceRef)
+
+    const rankedSeen = rankedLastSeen.get(path)
+    if (incomingKnown) {
+      // An input handler can release a delta late, under the time it
+      // arrived, so an older reading must not turn the clock back.
+      if (rankedSeen === undefined || millis > rankedSeen) {
+        rankedLastSeen.set(path, millis)
+      }
+    } else if (
+      rankedSeen !== undefined &&
+      millis - rankedSeen <= unknownSourceTimeout
+    ) {
+      return false
+    }
 
     // A configured source must always outrank an unconfigured one:
     // if the user ranked source X for this path, X should displace
@@ -638,23 +659,36 @@ export const getToPreferredDelta = (
                   return acc
                 }
                 const latest = getLatest(delta.context as Context, path)
-                // A timeout is the enforcer's verdict on a silent source,
-                // not a new reading. Ranked like one, a timed-out rank-1
-                // source would win the path back from a backup that has
-                // already taken over. It reaches consumers only from a
+                // A null is no reading: the enforcer's timeout of a silent
+                // source, or a source reporting it has no value (a GNSS
+                // receiver without a fix sends one every second). Ranked
+                // like a reading, it would keep or win the path back from a
+                // backup that has a value. It reaches consumers only from a
                 // source that is not disabled, and only while that source
                 // still holds the path or no source does. A device can win
                 // under its numeric ref before its canName turns out to be
-                // disabled. The timeout leaves its last-update time alone
-                // so a backup can take over without waiting.
-                if (pathValue.state?.timedOut) {
+                // disabled. A null leaves its source's last-update time
+                // alone, so a backup takes over counting from its last
+                // real value.
+                if (pathValue.value === null) {
                   const disabled =
                     getPrecedence(pathPrecedences, canonicalSource, false)
                       .timeout < 0
-                  if (
-                    !disabled &&
-                    (latest.sourceRef === '' ||
-                      canonicalise(latest.sourceRef) === canonicalSource)
+                  if (disabled) return acc
+                  if (latest.sourceRef === '') {
+                    // The first null on a free path holds it with no
+                    // last-update time, so consumers get one source's null
+                    // and any real reading still takes over at once.
+                    setLatest(
+                      delta.context as Context,
+                      path,
+                      canonicalSource,
+                      0
+                    )
+                    acc.push(pathValue)
+                  } else if (
+                    sourceRefIdentity(canonicalise(latest.sourceRef)) ===
+                    sourceRefIdentity(canonicalSource)
                   ) {
                     acc.push(pathValue)
                   }

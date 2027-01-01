@@ -88,7 +88,12 @@ import {
 } from './version'
 import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
-import { HullTypeSchema, type HullType } from '@signalk/server-api/typebox'
+import {
+  HullTypeSchema,
+  MmsiSchema,
+  SignalKUuidSchema,
+  type HullType
+} from '@signalk/server-api/typebox'
 import { ManufacturerCodeValues } from '@canboat/ts-pgns'
 
 const MAX_RATE_LIMIT_WINDOW_MS = 2 ** 31 - 1
@@ -256,6 +261,22 @@ const sourceAliasesSchema = Type.Record(
   Type.String(),
   Type.String({ minLength: 1 })
 )
+
+const settingsBlocksSchema = Type.Object({
+  options: Type.Optional(Type.Object({})),
+  courseApi: Type.Optional(
+    Type.Object(
+      { apiOnly: Type.Optional(Type.Boolean()) },
+      { additionalProperties: false }
+    )
+  ),
+  notifications: Type.Optional(
+    Type.Object(
+      { manageNotifications: Type.Optional(Type.Boolean()) },
+      { additionalProperties: false }
+    )
+  )
+})
 
 const ignoredInstanceConflictsSchema = Type.Record(
   Type.String(),
@@ -1252,7 +1273,16 @@ module.exports = function (
   app.securityStrategy.addAdminWriteMiddleware(`${SERVERROUTESPREFIX}/settings`)
 
   app.put(`${SERVERROUTESPREFIX}/settings`, (req: Request, res: Response) => {
-    const settings = req.body
+    const validation = validateAgainst(
+      settingsBlocksSchema,
+      req.body,
+      'settings'
+    )
+    if (!validation.ok) {
+      res.status(400).type('text/plain').send(validation.error)
+      return
+    }
+    const settings = { ...req.body, options: req.body.options ?? {} }
     const updatedSettings = structuredClone(app.config.settings)
 
     forIn(settings.interfaces, (enabled, name) => {
@@ -1427,7 +1457,11 @@ module.exports = function (
     res.json(json)
   })
 
-  function writeOldDefaults(req: Request, res: Response) {
+  function writeOldDefaults(
+    req: Request,
+    res: Response,
+    uuid: string | undefined
+  ) {
     let self
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let data: any
@@ -1471,8 +1505,8 @@ module.exports = function (
     setString('name', newVessel.name)
     setString('mmsi', newVessel.mmsi)
 
-    if (newVessel.uuid) {
-      setString('uuid', newVessel.uuid)
+    if (uuid) {
+      setString('uuid', uuid)
     } else {
       delete self.uuid
     }
@@ -1536,6 +1570,37 @@ module.exports = function (
     // Checked before any field is set, so a refused request leaves the
     // vessel as it was.
     if (
+      !isUndefined(vessel.mmsi) &&
+      vessel.mmsi !== null &&
+      vessel.mmsi !== '' &&
+      (typeof vessel.mmsi !== 'string' || !Value.Check(MmsiSchema, vessel.mmsi))
+    ) {
+      res.status(400).type('text/plain').send('MMSI must be nine digits')
+      return
+    }
+    const submittedUuid: unknown = vessel.uuid
+    let uuid: string | undefined
+    if (
+      submittedUuid !== undefined &&
+      submittedUuid !== null &&
+      submittedUuid !== ''
+    ) {
+      const trimmed =
+        typeof submittedUuid === 'string' ? submittedUuid.trim() : ''
+      const prefix = 'urn:mrn:signalk:uuid:'
+      const normalized = trimmed.startsWith(prefix)
+        ? trimmed
+        : `${prefix}${trimmed}`
+      if (!Value.Check(SignalKUuidSchema, normalized)) {
+        res
+          .status(400)
+          .type('text/plain')
+          .send('UUID must have the form urn:mrn:signalk:uuid:<UUID v4>')
+        return
+      }
+      uuid = normalized
+    }
+    if (
       !isUndefined(vessel.hullType) &&
       vessel.hullType !== null &&
       vessel.hullType !== '' &&
@@ -1554,9 +1619,9 @@ module.exports = function (
     app.config.vesselName = vessel.name
     de.setSelfValue('mmsi', vessel.mmsi)
     app.config.vesselMMSI = vessel.mmsi
-    if (vessel.uuid) {
-      de.setSelfValue('uuid', vessel.uuid)
-      app.config.vesselUUID = vessel.uuid
+    if (uuid) {
+      de.setSelfValue('uuid', uuid)
+      app.config.vesselUUID = uuid
     } else {
       de.removeSelfValue('uuid')
       delete app.config.vesselUUID
@@ -1629,7 +1694,7 @@ module.exports = function (
     }
 
     if (app.config.hasOldDefaults) {
-      writeOldDefaults(req, res)
+      writeOldDefaults(req, res, uuid)
     } else {
       writeBaseDeltasFile(app)
         .then(() => {

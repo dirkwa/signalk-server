@@ -69,6 +69,7 @@ import {
   WithSecurityStrategy
 } from './security.js'
 import { setupCors } from './cors'
+import { createCrossSiteGuard, WithCrossSiteGuard } from './crossSite'
 import {
   createExposureObserver,
   observeClientAddresses
@@ -87,6 +88,10 @@ import { isManagingNotifications } from './api/notifications'
 import checkNodeVersion from './version'
 import { hostWithoutPort } from './hostHeader'
 import helmet from 'helmet'
+import {
+  API_PATH_PREFIXES,
+  apiContentSecurityPolicy
+} from './apiContentSecurityPolicy'
 const debug = createDebug('signalk-server')
 
 import { migrateSourceRef } from './sourceref-migration'
@@ -131,6 +136,7 @@ class Server {
     SignalKMessageHub &
     PluginManager &
     WithSecurityStrategy &
+    WithCrossSiteGuard &
     IRouter &
     WithWrappedEmitter &
     WithProviderStatistics & {
@@ -167,12 +173,14 @@ class Server {
 
         // DISABLED (would break chart plotters, plugins, webapps):
         frameguard: false, // Allow embedding in iframes (chart plotters, MFDs)
+        // Webapps need different policies; API responses get their own below
         contentSecurityPolicy: false,
         crossOriginEmbedderPolicy: false,
         crossOriginOpenerPolicy: false,
         crossOriginResourcePolicy: false
       })
     )
+    app.use(API_PATH_PREFIXES, apiContentSecurityPolicy)
     app.use(bodyParser.json({ limit: FILEUPLOADSIZELIMIT }))
     app.use(bodyParser.urlencoded({ extended: true }))
 
@@ -210,6 +218,17 @@ class Server {
 
     setupCors(app, getSecurityConfig(app))
     startSecurity(app, opts ? opts.securityConfig : null)
+
+    const crossSiteGuard = createCrossSiteGuard(
+      () =>
+        app.securityStrategy.isDummy() ||
+        app.securityStrategy.getUsers(app.securityStrategy.getConfiguration())
+          .length === 0,
+      getSecurityConfig(app),
+      app.get('trust proxy fn')
+    )
+    app.refusesCrossSite = crossSiteGuard.refusesCrossSite
+    app.use(crossSiteGuard.middleware)
 
     require('./serverroutes')(app, saveSecurityConfig, getSecurityConfig)
     require('./put').start(app)

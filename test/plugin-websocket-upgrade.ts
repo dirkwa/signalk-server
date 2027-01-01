@@ -84,7 +84,9 @@ describe('plugin WebSocket endpoints', () => {
     process.env.SIGNALK_NODE_CONFIG_DIR = CONFIG_DIR
     writeUpgradePluginConfig(true)
     port = await freeport()
-    server = new Server({ config: { settings: { port } } }) as ServerHandle
+    server = new Server({
+      config: { settings: { port, mdns: false } }
+    }) as ServerHandle
     await server.start()
   })
 
@@ -163,6 +165,32 @@ describe('plugin WebSocket endpoints', () => {
   it('does not break the primary Signal K WebSocket', async () => {
     const ws = await connect('/signalk/v1/stream')
     ws.close()
+  })
+
+  it('rejects cross-origin WebSocket upgrades on all server endpoints', async () => {
+    for (const pathname of [
+      '/signalk/v1/stream',
+      '/signalk/v1/playback',
+      '/signalk/v2/api/ble/gateway/ws',
+      '/signalk/v2/api/vessels/self/ble/advertisements',
+      '/signalk/v2/api/streams/test',
+      '/plugins/upgradetestplugin/echo'
+    ]) {
+      await assert.rejects(
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`ws://localhost:${port}${pathname}`, {
+            origin: 'https://untrusted.example'
+          })
+          ws.on('open', () => {
+            ws.close()
+            resolve()
+          })
+          ws.on('error', reject)
+        }),
+        /403/,
+        pathname
+      )
+    }
   })
 
   it('re-registers endpoints across a config-change restart', async () => {

@@ -5,7 +5,7 @@ import {
   SignalKResourceType,
   SourceRef
 } from '@signalk/server-api'
-import { get as _get, set as _set } from 'lodash'
+import { get as _get, isEqual, set as _set } from 'lodash'
 import { createDebug } from './debug'
 import {
   createRequest,
@@ -59,6 +59,7 @@ interface PutApp extends Application {
 interface PathApp {
   intervals: NodeJS.Timeout[]
   interfaces: PutAppInterfaces
+  config: ConfigApp['config']
   securityStrategy: WithSecurityStrategy['securityStrategy']
   resourcesApi?: ResourcesApi
 }
@@ -117,6 +118,16 @@ interface SkRequest extends Request {
 type MetaActionHandler = (
   ...args: [...Parameters<ActionHandler>, username?: string]
 ) => ReturnType<ActionHandler>
+
+function canChangeRenderer(app: PathApp, req?: SkRequest | null): boolean {
+  return (
+    !req ||
+    app.securityStrategy.isDummy() ||
+    app.securityStrategy.hasAdminAccess?.(req) === true
+  )
+}
+
+const RENDERER_PERMISSION_MESSAGE = 'Only an admin can set or change a renderer'
 
 const actionHandlers: ActionHandlers = {}
 let putMetaHandler: MetaActionHandler
@@ -274,6 +285,32 @@ export function start(app: PutApp): void {
       }
     }
 
+    const previousMeta = app.config.baseDeltaEditor.getMeta(context, metaPath)
+
+    // A client that sends back the metadata it was shown includes what the
+    // path inherits: the specification's fields, the contract its subtree
+    // declares and what a plugin supplied in a meta delta. Stored, each would
+    // become an override that pins the path to today's value as if the user
+    // had chosen it, and a later change from the plugin or the server would
+    // no longer apply. Display units have their own handling below.
+    if (!singleField) {
+      const inherited = (getMetadata('vessels.self.' + metaPath) ??
+        {}) as Record<string, unknown>
+      const saved = (previousMeta ?? {}) as Record<string, unknown>
+      for (const key of Object.keys(metaValue)) {
+        if (
+          key !== 'displayUnits' &&
+          // A timeout of 'auto' takes effect only once stored.
+          !(key === 'timeout' && typeof inherited[key] !== 'number') &&
+          saved[key] === undefined &&
+          inherited[key] !== undefined &&
+          isEqual(metaValue[key], inherited[key])
+        ) {
+          delete metaValue[key]
+        }
+      }
+    }
+
     // set empty zones array explicitly to null
     for (const prop in metaValue) {
       if (
@@ -282,25 +319,6 @@ export function start(app: PutApp): void {
       ) {
         metaValue[prop] = null
       }
-    }
-
-    const previousMeta = app.config.baseDeltaEditor.getMeta(context, metaPath)
-
-    // A client that sends back the metadata it was shown includes the
-    // contract the path inherits. Stored, it would become an override that
-    // pins the path to today's classification as if the user had chosen it.
-    if (
-      !singleField &&
-      metaValue.updateContract !== undefined &&
-      (previousMeta as { updateContract?: unknown } | null | undefined)
-        ?.updateContract === undefined &&
-      metaValue.updateContract ===
-        (
-          getMetadata('vessels.self.' + metaPath) as
-            { updateContract?: unknown } | undefined
-        )?.updateContract
-    ) {
-      delete metaValue.updateContract
     }
 
     if (metaValue.displayUnits) {
@@ -316,7 +334,11 @@ export function start(app: PutApp): void {
         stored && narrowToListedCategory(metaPath, stored)
     }
 
-    app.config.baseDeltaEditor.setMeta(context, metaPath, metaValue)
+    // Everything sent back was inherited and nothing is stored yet, so there
+    // is nothing of the user's own to store.
+    if (Object.keys(metaValue).length > 0 || previousMeta) {
+      app.config.baseDeltaEditor.setMeta(context, metaPath, metaValue)
+    }
 
     // Remove fields that were deleted from the in-memory metadata registry
     // so they don't get re-injected via the spread below
@@ -533,6 +555,26 @@ export function deletePath(
           (parts.length > 1 && parts[parts.length - 1] === 'meta') ||
           (parts.length > 1 && parts[parts.length - 2] === 'meta')
         ) {
+          const field = parts[parts.length - 1]
+          const metaPath = parts.slice(0, field === 'meta' ? -1 : -2).join('.')
+          const savedMeta: Record<string, unknown> | null | undefined =
+            app.config.baseDeltaEditor.getMeta(context, metaPath)
+          if (
+            !canChangeRenderer(app, req) &&
+            (field === 'renderer' ||
+              (field === 'meta' &&
+                savedMeta !== null &&
+                savedMeta !== undefined &&
+                Object.hasOwn(savedMeta, 'renderer')))
+          ) {
+            updateRequest(request.requestId, 'COMPLETED', {
+              statusCode: 403,
+              message: RENDERER_PERMISSION_MESSAGE
+            })
+              .then(resolve)
+              .catch(reject)
+            return
+          }
           handler = deleteMetaHandler
         }
 
@@ -628,6 +670,49 @@ export function putPath(
           (parts.length > 1 && parts[parts.length - 1] === 'meta') ||
           (parts.length > 1 && parts[parts.length - 2] === 'meta')
         ) {
+          const field = parts[parts.length - 1]
+          const metaPath = parts.slice(0, field === 'meta' ? -1 : -2).join('.')
+          if (!canChangeRenderer(app, req)) {
+            const submitted =
+              field === 'meta' &&
+              body.value !== null &&
+              typeof body.value === 'object'
+                ? body.value
+                : null
+            const hasRenderer =
+              field === 'renderer' ||
+              (submitted !== null && Object.hasOwn(submitted, 'renderer'))
+            const current = getMetadata('vessels.self.' + metaPath) as
+              { renderer?: unknown } | undefined
+            const savedMeta: Record<string, unknown> | null | undefined =
+              app.config.baseDeltaEditor.getMeta(context, metaPath)
+            const hasSavedRenderer =
+              savedMeta !== null &&
+              savedMeta !== undefined &&
+              Object.hasOwn(savedMeta, 'renderer')
+            const renderer =
+              field === 'renderer'
+                ? body.value
+                : submitted && Reflect.get(submitted, 'renderer')
+            if (
+              (hasRenderer && !isEqual(renderer, current?.renderer)) ||
+              (hasRenderer &&
+                (field === 'renderer' || hasSavedRenderer) &&
+                !isEqual(renderer, savedMeta?.renderer)) ||
+              (field === 'meta' &&
+                submitted !== null &&
+                !hasRenderer &&
+                hasSavedRenderer)
+            ) {
+              updateRequest(request.requestId, 'COMPLETED', {
+                statusCode: 403,
+                message: RENDERER_PERMISSION_MESSAGE
+              })
+                .then(resolve)
+                .catch(reject)
+              return
+            }
+          }
           const username = req?.skPrincipal?.identifier
           handler = (metaContext, metaPath, value, cb) =>
             putMetaHandler(metaContext, metaPath, value, cb, username)
@@ -778,6 +863,13 @@ export function deRegisterActionHandler(
     delete actionHandlers[context][path][source]
     debug(`de-registered action handler for ${context} ${path} ${source}`)
   }
+}
+
+/** Whether a handler serves PUT requests for the path in any context. */
+export function hasActionHandler(path: string): boolean {
+  return Object.values(actionHandlers).some(
+    (paths) => Object.keys(paths[path] ?? {}).length > 0
+  )
 }
 
 /** Writes `resources.<type>.<id>` through the Resources API provider, so v1

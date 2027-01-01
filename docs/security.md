@@ -18,6 +18,8 @@ The available security options relate to:
 
 A server without security gives everyone who can reach it full admin rights, including installing plugins, which run code on the server. Never make an unsecured server reachable from the internet. When it gets a request from an internet address, the server warns about it in its log and on the Dashboard. To reach the boat from ashore, use a VPN such as WireGuard or Tailscale rather than opening a port.
 
+While security is disabled or no user has been created, browser requests that change data and WebSocket connections are accepted only from the server's own origin or origins explicitly listed in `allowedCorsOrigins` in `security.json`. Native clients without an Origin header remain able to connect. A wildcard (`*`) trusts every origin and disables this browser protection. A reverse proxy that changes the Host header must list its public origin; configure `trustProxy` for a proxy that terminates HTTPS. These checks do not replace authentication: enable security to restrict access.
+
 ## Enabling Security
 
 When Signal K Server does not have security enabled, the top right corner of the Admin UI shows `Enable Security` instead of `Login`.
@@ -167,23 +169,27 @@ The _Server Settings_ option `httpAlongsideSsl` keeps serving the whole server, 
 
 Signal K Server uses the `helmet` middleware to set security-related HTTP headers:
 
-| Header                            | Value            | Purpose                                            |
-| --------------------------------- | ---------------- | -------------------------------------------------- |
-| X-Content-Type-Options            | nosniff          | Prevents MIME type sniffing attacks                |
-| X-Frame-Options                   | SAMEORIGIN       | Prevents clickjacking (allows same-origin iframes) |
-| X-DNS-Prefetch-Control            | off              | Privacy protection                                 |
-| X-Download-Options                | noopen           | Prevents IE from executing downloads               |
-| X-Permitted-Cross-Domain-Policies | none             | Blocks Flash/PDF cross-domain access               |
-| Referrer-Policy                   | no-referrer      | Privacy protection                                 |
-| Strict-Transport-Security         | max-age=15552000 | Forces HTTPS (only sent on HTTPS connections)      |
+| Header                            | Value                           | Purpose                                                                                                                              |
+| --------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| X-Content-Type-Options            | nosniff                         | Prevents MIME type sniffing attacks                                                                                                  |
+| X-DNS-Prefetch-Control            | off                             | Privacy protection                                                                                                                   |
+| X-Download-Options                | noopen                          | Prevents IE from executing downloads                                                                                                 |
+| X-Permitted-Cross-Domain-Policies | none                            | Blocks Flash/PDF cross-domain access                                                                                                 |
+| Referrer-Policy                   | strict-origin-when-cross-origin | Other sites see only the server's origin, never path or query                                                                        |
+| Strict-Transport-Security         | helmet's default                | Forces HTTPS once a browser receives it over HTTPS (browsers ignore it over plain HTTP); cleared while plain HTTP runs alongside SSL |
 
 ### Intentionally Disabled
 
 The following helmet features are disabled to maintain compatibility with the SignalK ecosystem:
 
-- **Content-Security-Policy**: Would prevent webapps (Freeboard, Instrumentpanel) from loading external resources like map tiles and CDN scripts
+- **X-Frame-Options**: Would prevent chart plotters (MFDs) from showing webapps in a frame
+- **Content-Security-Policy**: Would prevent webapps (Freeboard, Instrumentpanel) from loading external resources like map tiles and CDN scripts. API responses get their own policy, see below.
 - **Cross-Origin-Embedder-Policy**: Would prevent chart plotters from embedding SignalK data
 - **Cross-Origin-Resource-Policy**: Would prevent legitimate cross-origin API access from instruments and apps
+
+### API Responses
+
+Responses below `/signalk` and `/skServer` carry a `Content-Security-Policy` that allows no resources and sandboxes the document. They are data, never pages: should a browser open one directly, nothing in it runs on the server's origin, where a script would act with the viewer's session. Browsers still show JSON, text and images, and apps reading the API with `fetch()` or `<img>` are not affected. The AsyncAPI viewer at `/skServer/asyncapi/docs` is a page and does not get this policy, nor does anything below `/skServer/plugins/`, where plugins mount routes that may serve pages; the server's own plugin endpoints there are left out with them.
 
 ## Reverse Proxy Configuration (Trust Proxy)
 

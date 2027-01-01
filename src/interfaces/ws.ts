@@ -54,6 +54,7 @@ import {
 import { resolvePathDisplayUnits, PathUnitsMetadata } from '../unitpreferences'
 import { Delta, hasMeta, hasValues } from '@signalk/server-api'
 import { userAgentOf } from '../userAgent'
+import { WithCrossSiteGuard } from '../crossSite'
 
 const debug = createDebug('signalk-server:interfaces:ws')
 const debugConnection = createDebug('signalk-server:interfaces:ws:connections')
@@ -242,7 +243,7 @@ interface WsAppConfig {
 
 type TrustProxyFn = (address: string, hop: number) => boolean
 
-interface WsApp {
+interface WsApp extends WithCrossSiteGuard {
   server: unknown
   noteClientAddress: ClientAddressObserver
   config: WsAppConfig
@@ -264,6 +265,8 @@ interface WsApp {
   }
   on: (event: string, handler: (data: unknown) => void) => void
   removeListener: (event: string, handler: (data: unknown) => void) => void
+  emit: (event: string, data: unknown) => boolean
+  listenerCount: (event: string) => number
   handleMessage: (source: string, msg: WsMessage) => void
   setProviderError: (provider: string, message: string) => void
   get: (setting: 'trust proxy fn') => TrustProxyFn
@@ -301,6 +304,10 @@ export interface WebSocketClient {
 }
 
 const DEFAULT_MAX_WS_CONNECTIONS_PER_IP = 30
+
+// Folds a burst of connects and disconnects, such as a page reload or a
+// client reconnecting in a loop, into one client list for the admin UIs.
+const CLIENTS_EVENT_DELAY_MS = 500
 
 // With read-only access allowed, tokensecurity gives a client without a
 // token a principal too, but marks it unauthenticated: it names no user or
@@ -374,6 +381,19 @@ function wsInterface(app: WsApp): WsApi {
   let stopping = false
   const pathSources: PathSources = new Map()
   const ipConnectionCounts = new Map<string, number>()
+  let clientsEventTimer: ReturnType<typeof setTimeout> | undefined
+
+  const announceClients = () => {
+    if (clientsEventTimer || stopping) return
+    clientsEventTimer = setTimeout(() => {
+      clientsEventTimer = undefined
+      if (app.listenerCount('serverAdminEvent') === 0) return
+      app.emit('serverAdminEvent', {
+        type: 'WEBSOCKET_CLIENTS',
+        data: api.getClients()
+      })
+    }, CLIENTS_EVENT_DELAY_MS)
+  }
 
   const api: WsApi = {
     mdns: {
@@ -574,7 +594,8 @@ function wsInterface(app: WsApp): WsApi {
             ipConnectionCounts,
             maxWsConnectionsPerIp,
             app.get('trust proxy fn'),
-            () => stopping
+            () => stopping,
+            app.refusesCrossSite
           )
         )
 
@@ -770,12 +791,14 @@ function wsInterface(app: WsApp): WsApi {
           } else {
             handleRealtimeConnection(app, spark, onChange)
           }
+          announceClients()
         })
 
         primus.on('disconnection', function (primusSpark: unknown) {
           const spark = primusSpark as Spark
           spark.onDisconnects.forEach((f) => f())
           debug(spark.id + ' disconnected')
+          announceClients()
         })
 
         return primus
@@ -785,6 +808,7 @@ function wsInterface(app: WsApp): WsApi {
     stop: function () {
       debug('Destroying primuses...')
       stopping = true
+      clearTimeout(clientsEventTimer)
       primuses.forEach((primus) => {
         primus.forEach((primusSpark: unknown) => {
           const spark = primusSpark as Spark
@@ -1001,7 +1025,8 @@ function createPrimusAuthorize(
   ipConnectionCounts: Map<string, number>,
   maxConnectionsPerIp: number,
   trustProxy: TrustProxyFn,
-  isStopping: () => boolean
+  isStopping: () => boolean,
+  refusesCrossSite: WithCrossSiteGuard['refusesCrossSite']
 ): (req: unknown, authorized: (err?: Error) => void) => void {
   return function (
     primusReq: unknown,
@@ -1016,6 +1041,15 @@ function createPrimusAuthorize(
     if (isStopping()) {
       authorized(
         Object.assign(new Error('Server is stopping'), { statusCode: 503 })
+      )
+      return
+    }
+
+    if (refusesCrossSite(req)) {
+      authorized(
+        Object.assign(new Error('Cross-origin WebSocket forbidden'), {
+          statusCode: 403
+        })
       )
       return
     }
@@ -1094,6 +1128,26 @@ function processUpdates(
       spark.request.connection.remoteAddress + ' needs authentication'
     )
     return
+  }
+  if (
+    !app.securityStrategy.isDummy() &&
+    !app.securityStrategy.hasAdminAccess?.(spark.request)
+  ) {
+    for (const update of msg.updates ?? []) {
+      if (hasMeta(update)) {
+        for (const meta of update.meta) {
+          const value: unknown = meta?.value
+          if (
+            value !== null &&
+            typeof value === 'object' &&
+            Object.hasOwn(value, 'renderer')
+          ) {
+            debug('dropped renderer from non-admin ws meta update')
+            Reflect.deleteProperty(value, 'renderer')
+          }
+        }
+      }
+    }
   }
   app.handleMessage(spark.request.source || 'ws', msg)
 
@@ -1238,7 +1292,10 @@ function handleValuesMeta(
   const fullContextPathKey = getContextPathMetaKey(this.context, kp.path)
   if (kp.path && !this.spark.sentMetaData[fullContextPathKey]) {
     const split = kp.path.split('.')
-    for (let i = split.length; i > 1; i--) {
+    // The first segment of a nested path is a group with no meta of its own;
+    // a path with one segment is the leaf itself.
+    const shortest = Math.min(split.length, 2)
+    for (let i = split.length; i >= shortest; i--) {
       const path = split.slice(0, i).join('.')
       const partialContextPathKey = getContextPathMetaKey(this.context, path)
       if (this.spark.sentMetaData[partialContextPathKey]) {

@@ -19,7 +19,10 @@ export const STALENESS_PLUGIN_ID = 'staleness'
 
 const NOTIFICATIONS_PREFIX = 'notifications.'
 const NOTIFICATIONS_ROOT = 'notifications'
-const DEFAULT_TIMEOUT_SECONDS = 60
+// Above 60 s on purpose: many sources send once a minute (slow sensors,
+// NMEA 2000 PGNs at 60 s, plugins that poll every minute), and a one-minute
+// timeout flags them stale whenever an update arrives a moment late.
+const DEFAULT_TIMEOUT_SECONDS = 75
 const DEFAULT_CHECK_INTERVAL_MS = 1000
 const NEVER_TIMEOUT = 0
 // `timeout: 'auto'` derives the effective timeout from observed delta
@@ -33,6 +36,11 @@ const DEFAULT_AUTO_WARMUP_SECONDS = 30
 const AUTO_INTERVAL_MULTIPLIER = 5
 const AUTO_MIN_TIMEOUT_MS = 2 * 1000
 const AUTO_MAX_TIMEOUT_MS = 300 * 1000
+
+// Notifications are raised and cleared on events, not refreshed on a
+// schedule, so they never time out.
+const isNotificationPath = (path: string): boolean =>
+  path === NOTIFICATIONS_ROOT || path.startsWith(NOTIFICATIONS_PREFIX)
 
 interface AutoSampler {
   // Fixed-size ring of inter-arrival intervals in ms. `head` marks the
@@ -141,6 +149,10 @@ export class StalenessEnforcer {
   onIncoming(context: string, path: string, sourceRef: string): void {
     const key = makeKey(context, path, sourceRef)
     if (this.timedOut.size > 0) this.timedOut.delete(key)
+    // `tick` reads samplers only for non-notification paths of the self
+    // context; a sampler for anything else would be held until context
+    // eviction without ever being read.
+    if (context !== this.app.selfContext || isNotificationPath(path)) return
     this.recordAutoSample(key)
   }
 
@@ -253,9 +265,7 @@ export class StalenessEnforcer {
     context: string,
     now: number
   ): void {
-    if (path === NOTIFICATIONS_ROOT || path.startsWith(NOTIFICATIONS_PREFIX)) {
-      return
-    }
+    if (isNotificationPath(path)) return
 
     const meta = this.lookupMeta(context, path)
     const updateContract = this.resolveUpdateContract(context, path, meta)
