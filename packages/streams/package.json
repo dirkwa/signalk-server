@@ -66,8 +66,8 @@
   "homepage": "https://github.com/SignalK/signalk-server-node#readme",
   "dependencies": {
     "@canboat/canboatjs": "^4.0.0-beta.4",
-    "@canboat/ts-pgns": "^3.0.0",
-    "@canboat/wasm": "^9.1.0",
+    "@canboat/ts-pgns": "^5.1.0",
+    "@canboat/wasm": "^10.2.1",
     "@signalk/client": "^2.4.0",
     "@signalk/n2k-signalk": "^5.0.0-beta.3",
     "@signalk/nmea0183-signalk": "^3.20.0",
