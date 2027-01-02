@@ -3,6 +3,7 @@ import { Socket } from 'net'
 import { ByteDecoder, unwrapAnalyzerOutput } from '@canboat/wasm'
 import type { CreateDebug, DebugLogger } from './types'
 import { subscribeN2kOut, N2kOutEventOptions } from './n2k-out-events'
+import { WasmN2kFilter, WasmFilterOptions } from './wasm-n2k-filter'
 
 /*
  * Binary-framing NMEA 2000 source backed by @canboat/wasm's
@@ -19,7 +20,7 @@ import { subscribeN2kOut, N2kOutEventOptions } from './n2k-out-events'
  * and written to the socket.
  */
 
-interface WasmN2kBytesOptions extends N2kOutEventOptions {
+interface WasmN2kBytesOptions extends N2kOutEventOptions, WasmFilterOptions {
   app: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     on(event: string, cb: (...args: any[]) => void): void
@@ -91,12 +92,14 @@ export default class WasmN2kBytes extends Transform {
   private txReady = false
   private unsubscribeTx: (() => void) | null = null
   private readonly debug: DebugLogger
+  private readonly connectionFilter: WasmN2kFilter | undefined
 
   constructor(options: WasmN2kBytesOptions) {
     super({ objectMode: true })
     this.options = options
     const createDebug = options.createDebug ?? require('debug')
     this.debug = createDebug('signalk:streams:wasm-n2k-bytes')
+    this.connectionFilter = WasmN2kFilter.fromOptions(options)
 
     const configError = options.device ? null : tcpConfigError(options)
     if (configError) {
@@ -240,6 +243,9 @@ export default class WasmN2kBytes extends Transform {
         const timestamp = new Date().toISOString()
         for (const record of records) {
           const pgnData = unwrapAnalyzerOutput(JSON.parse(record))
+          if (this.connectionFilter && !this.connectionFilter.passes(pgnData)) {
+            continue
+          }
           pgnData.timestamp = timestamp
           pgnData.providerId = this.options.providerId
           this.push(pgnData)

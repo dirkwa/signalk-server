@@ -2,6 +2,7 @@ import { Transform, TransformCallback } from 'stream'
 import { FromPgn, TxEncoder } from '@canboat/wasm'
 import type { CreateDebug, DebugLogger } from './types'
 import { subscribeN2kOut, N2kOutEventOptions } from './n2k-out-events'
+import { WasmN2kFilter, WasmFilterOptions } from './wasm-n2k-filter'
 
 /*
  * NMEA 2000 parser element backed by @canboat/wasm — the canboat wire
@@ -26,7 +27,7 @@ import { subscribeN2kOut, N2kOutEventOptions } from './n2k-out-events'
  * for the transport element to write.
  */
 
-interface WasmN2kOptions extends N2kOutEventOptions {
+interface WasmN2kOptions extends N2kOutEventOptions, WasmFilterOptions {
   app: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     on(event: string, cb: (...args: any[]) => void): void
@@ -78,6 +79,7 @@ export default class WasmN2k extends Transform {
   private readonly providerId: string | undefined
   private readonly receiveTime: boolean
   private readonly debug: DebugLogger
+  private readonly connectionFilter: WasmN2kFilter | undefined
   private unsubscribeTx: (() => void) | null = null
 
   constructor(options: WasmN2kOptions) {
@@ -86,6 +88,7 @@ export default class WasmN2k extends Transform {
     const createDebug = options.createDebug ?? require('debug')
     this.debug = createDebug('signalk:streams:wasm-n2k')
 
+    this.connectionFilter = WasmN2kFilter.fromOptions(options)
     this.fromPgn = new FromPgn(
       options.j1939 === true ? { j1939: true } : undefined
     )
@@ -155,7 +158,10 @@ export default class WasmN2k extends Transform {
     pgnData: ReturnType<FromPgn['parseString']>,
     timestamp?: string
   ): void {
-    if (pgnData) {
+    if (
+      pgnData &&
+      (!this.connectionFilter || this.connectionFilter.passes(pgnData))
+    ) {
       if (timestamp) {
         pgnData.timestamp = timestamp
       } else if (this.receiveTime || !pgnData.timestamp) {
@@ -176,6 +182,10 @@ export default class WasmN2k extends Transform {
       // A frame from canboatjs's canbus transport (the canSocket
       // AF_CAN shim): header already decomposed, payload raw.
       const { prio, pgn, src, dst } = chunk.pgn
+      if (this.connectionFilter?.excludes(pgn)) {
+        done()
+        return
+      }
       this.emitPgn(this.fromPgn.parseFrame(prio, pgn, src, dst, chunk.data))
     } else if (
       typeof chunk === 'object' &&
