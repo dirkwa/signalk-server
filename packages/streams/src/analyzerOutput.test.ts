@@ -77,6 +77,40 @@ describe('unwrapAnalyzerOutput', () => {
     ])
   })
 
+  it('gives TIME and DURATION fields in seconds, as canboatjs does', () => {
+    const systemTime = unwrapAnalyzerOutput({
+      systemTime: {
+        pgn: 126992,
+        src: 3,
+        dst: 255,
+        prio: 3,
+        fields: {
+          date: '2016.02.28',
+          time: { value: 71826, name: '19:57:06' }
+        }
+      }
+    })
+    expect((systemTime.fields as Record<string, unknown>).time).to.equal(71826)
+    expect((systemTime.fields as Record<string, unknown>).date).to.equal(
+      '2016.02.28'
+    )
+
+    const engine = unwrapAnalyzerOutput({
+      engineParametersDynamic: {
+        pgn: 127489,
+        src: 16,
+        dst: 255,
+        prio: 2,
+        fields: {
+          totalEngineHours: { value: 15389640, name: '4274:54:00' }
+        }
+      }
+    })
+    expect(
+      (engine.fields as Record<string, unknown>).totalEngineHours
+    ).to.equal(15389640)
+  })
+
   it('supplies an empty fields object when the analyzer omits it', () => {
     // All-empty messages (e.g. blank Configuration Information) arrive with
     // no fields key; n2k-signalk's meta-PGN handlers return n2k.fields

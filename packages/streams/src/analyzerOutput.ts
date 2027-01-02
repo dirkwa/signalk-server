@@ -23,8 +23,9 @@ import { getPGNWithId } from '@canboat/ts-pgns'
  * The analyzer cannot be told to follow canboatjs's convention, but with
  * -nv it emits every such field as {value, name}, which lets us pick the
  * right representation per field using the PGN schema: the envelope key is
- * exactly the ts-pgns definition id, and INDIRECT_LOOKUP fields take the
- * numeric value while everything else prefers the name. Bit lookups arrive
+ * exactly the ts-pgns definition id, and INDIRECT_LOOKUP, TIME and DURATION
+ * fields take the numeric value (seconds for the time fields, as canboatjs
+ * gives them) while everything else prefers the name. Bit lookups arrive
  * as arrays of {value, name} and map to arrays of names, matching canboatjs.
  *
  * One more asymmetry: the analyzer omits SPARE/RESERVED fields whose bits
@@ -45,6 +46,15 @@ const isNameValue = (v: unknown): v is NameValue =>
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
+
+const VALUE_FIELD_TYPES: ReadonlySet<string> = new Set([
+  'INDIRECT_LOOKUP',
+  'TIME',
+  'DURATION'
+])
+
+const takesValue = (fieldType: string | undefined): boolean =>
+  fieldType !== undefined && VALUE_FIELD_TYPES.has(fieldType)
 
 interface SchemaInfo {
   types: Record<string, string>
@@ -100,9 +110,9 @@ function normalizeValue(
     }
     return value.map((entry) =>
       isNameValue(entry)
-        ? // Same rule as the scalar branch: indirect lookups stay
-          // numeric — a name string would change re-encoded output.
-          fieldType === 'INDIRECT_LOOKUP'
+        ? // Same rule as the scalar branch: a name string would change
+          // re-encoded output or the time fields' units.
+          takesValue(fieldType)
           ? entry.value
           : (entry.name ?? entry.value)
         : isPlainObject(entry)
@@ -111,9 +121,7 @@ function normalizeValue(
     )
   }
   if (isNameValue(value)) {
-    return fieldType === 'INDIRECT_LOOKUP'
-      ? value.value
-      : (value.name ?? value.value)
+    return takesValue(fieldType) ? value.value : (value.name ?? value.value)
   }
   if (isPlainObject(value)) {
     return normalizeFields(value, types)
